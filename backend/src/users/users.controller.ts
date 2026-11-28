@@ -8,7 +8,6 @@ import {
   Param,
   ParseUUIDPipe,
   Patch,
-  UseGuards,
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
@@ -18,7 +17,6 @@ import {
 } from '@nestjs/swagger';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
-import { EmailVerifiedGuard } from '../common/guards/email-verified.guard';
 import type { RequestUser } from '../common/guards/request-user';
 import { OwnProfileDto, PublicProfileDto } from './dto/profile-response';
 import {
@@ -31,14 +29,14 @@ import { UsersService } from './users.service';
 /**
  * UsersController (plan §6.2, FR-07/08/10/63).
  * All routes require an authenticated, email-verified player
- * (global JwtAuthGuard + AccountStatusGuard + this controller's
- * EmailVerifiedGuard + @Roles('player')). No route takes a user id
+ * (global JwtAuthGuard + AccountStatusGuard + EmailVerifiedGuard +
+ * @Roles('player')); verification is enforced globally, not by a
+ * controller-level guard. No route takes a user id
  * from the client except GET /users/{id}/profile, which returns
  * public fields only.
  */
 @ApiTags('users')
 @ApiBearerAuth()
-@UseGuards(EmailVerifiedGuard)
 @Roles('player')
 @Controller('users')
 export class UsersController {

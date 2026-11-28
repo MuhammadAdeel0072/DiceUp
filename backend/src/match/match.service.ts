@@ -15,6 +15,7 @@ import type { AppConfig } from '../config/configuration';
 import { REDIS_KEYS } from '../redis/redis-keys';
 import { RedisService } from '../redis/redis.service';
 import { RoomBroadcaster } from '../rooms/room-broadcaster';
+import { RoomsService } from '../rooms/rooms.service';
 import { GameConfiguration } from '../rooms/entities/game-configuration.entity';
 import { Match } from '../rooms/entities/match.entity';
 import { MatchPlayer } from '../rooms/entities/match-player.entity';
@@ -246,6 +247,14 @@ export class MatchService implements OnModuleInit, OnModuleDestroy {
      * ConfigService is global, so it is always injected there.
      */
     @Optional() private readonly config?: ConfigService,
+    /**
+     * Optional so unit tests can keep constructing the service
+     * without it; without it match completion cannot close the
+     * room row (the socket eviction still runs). In the app
+     * RoomsService is always injected (MatchModule imports
+     * RoomsModule) — closing the room is part of match completion.
+     */
+    @Optional() private readonly roomsService?: RoomsService,
   ) {}
 
   // -- Lifecycle: recovery + sweepers (Stage 6, NFR-33) -----------------
@@ -521,7 +530,24 @@ export class MatchService implements OnModuleInit, OnModuleDestroy {
   ): Promise<{ roomId: string; seats: SeatView[] }> {
     const loaded = await this.loadGame(matchId);
     this.requireSeat(loaded, userId);
+    // F3 remediation: a forfeited player must not re-subscribe.
+    // A reconnect + any game intent used to re-join the socket room
+    // here, before requireActivePlayer was ever checked — the socket
+    // then kept receiving live match state. Reading state is still
+    // allowed (requestState/getMatchState check only requireSeat).
+    this.requireActivePlayer(loaded, userId);
     return { roomId: loaded.roomId, seats: loaded.seats };
+  }
+
+  /**
+   * True when the user is still an ACTIVE player in the match (a
+   * seat with no result). Used by the gateway's eviction guard so a
+   * rejoin is never evicted by a stale eviction call.
+   */
+  async isActiveMatchPlayer(matchId: string, userId: string): Promise<boolean> {
+    const loaded = await this.loadGame(matchId);
+    const row = this.playerRow(loaded, userId);
+    return row !== null && row.result == null;
   }
 
   /** The match view for a player (403 NOT_MATCH_PLAYER otherwise). */
@@ -710,7 +736,7 @@ export class MatchService implements OnModuleInit, OnModuleDestroy {
       });
       await this.broadcaster.emitGameEvent(
         loaded.roomId,
-        loaded.seats.map((s) => s.userId),
+        this.activeMemberIds(loaded),
         'player:disconnected',
         toPlayerDisconnectedSocketPayload(
           active,
@@ -750,7 +776,7 @@ export class MatchService implements OnModuleInit, OnModuleDestroy {
       });
       await this.broadcaster.emitGameEvent(
         loaded.roomId,
-        loaded.seats.map((s) => s.userId),
+        this.activeMemberIds(loaded),
         'player:reconnected',
         toPlayerReconnectedSocketPayload(active, loaded.seq, userId),
       );
@@ -940,6 +966,12 @@ export class MatchService implements OnModuleInit, OnModuleDestroy {
       diceRoller: this.diceRoller,
     });
     loaded.seq = seq + (turnPassed || (matchEnds && !cancelMatch) ? 1 : 0);
+    // Snapshot the notify list BEFORE the standings sync below
+    // stamps results onto the cached rows: `player:forfeited` and
+    // a terminal `match:ended` go to the forfeiting player plus
+    // every player still active at forfeit time (the winner
+    // included) — players forfeited earlier hear neither.
+    const forfeitNotifyIds = this.forfeitNotifyIds(loaded, userId);
     if (matchEnds && !cancelMatch) {
       loaded.match.status = 'completed';
       loaded.match.winnerId = winnerId;
@@ -965,17 +997,29 @@ export class MatchService implements OnModuleInit, OnModuleDestroy {
       this.syncPlayerRow(loaded, userId, { result: 'forfeit' });
     }
     this.games.set(matchId, loaded);
-    const memberIds = loaded.seats.map((s) => s.userId);
+    // The follow-up `turn:changed` (match continues) goes to the
+    // still-active players only — computed after the sync above,
+    // so the forfeited player is excluded.
+    const activeIds = this.activeMemberIds(loaded);
     await this.broadcaster.emitGameEvent(
       loaded.roomId,
-      memberIds,
+      forfeitNotifyIds,
       'player:forfeited',
       toPlayerForfeitedSocketPayload(matchId, seq, userId),
+    );
+    // Evict immediately after the forfeit emit, BEFORE any
+    // follow-up broadcast — the forfeited player's sockets leave
+    // the room now, so the turn/match-end below cannot reach them
+    // through a stale membership (the filtered broadcast is the
+    // second layer, not the only one). Skipped when the player is
+    // somehow active again (re-read at eviction time).
+    await this.broadcaster.evictUserFromRoom(loaded.roomId, userId, async () =>
+      this.isActiveMatchPlayer(matchId, userId),
     );
     if (turnPassed) {
       await this.broadcaster.emitGameEvent(
         loaded.roomId,
-        memberIds,
+        activeIds,
         'turn:changed',
         toTurnChangedSocketPayload(
           matchId,
@@ -988,7 +1032,7 @@ export class MatchService implements OnModuleInit, OnModuleDestroy {
     if (matchEnds && !cancelMatch) {
       await this.broadcaster.emitGameEvent(
         loaded.roomId,
-        memberIds,
+        forfeitNotifyIds,
         'match:ended',
         toMatchEndedSocketPayload(matchId, followUpSeq, {
           winnerId: winnerId!,
@@ -996,6 +1040,7 @@ export class MatchService implements OnModuleInit, OnModuleDestroy {
           snapshot: newState.toJson(),
         }),
       );
+      await this.closeMatchRoom(loaded.roomId);
     }
     return {
       forfeited: true,
@@ -1125,17 +1170,15 @@ export class MatchService implements OnModuleInit, OnModuleDestroy {
       const matchEnded = winnerId !== null;
       const newDeadline = new Date(Date.now() + cfg.turnTimerSeconds * 1000);
       const newEpoch = loaded.match.turnEpoch + 1;
-      // Seq layout mirrors rollDice/moveToken: the primary rows
-      // first (dice, then move), one follow-up row (turn change or
-      // match end) at last primary seq + 1.
+      // Seq invariant: each written row consumes exactly one seq,
+      // in write order: dice, then move, then follow-up (turn change
+      // or match end). A move-only timeout (already rolled) writes
+      // no dice row, so it must not reserve a dice slot — the move
+      // takes the very next seq, never L+2 with L+1 unwritten.
       let seq = loaded.seq + 1;
-      const diceSeq = rolledValue !== null ? seq : null;
-      if (moved) seq += 1;
-      const moveSeq = moved ? (diceSeq !== null ? diceSeq + 1 : seq) : null;
-      const followUpSeq =
-        turnChangedPlayerId || matchEnded
-          ? (moveSeq ?? diceSeq ?? seq) + 1
-          : null;
+      const diceSeq = rolledValue !== null ? seq++ : null;
+      const moveSeq = moved ? seq++ : null;
+      const followUpSeq = turnChangedPlayerId || matchEnded ? seq++ : null;
       const standings = moved?.payload.matchEnded?.standings ?? null;
       const outcome = await this.runGameTransaction(matchId, async (m) => {
         if (rolledValue !== null) {
@@ -1224,6 +1267,13 @@ export class MatchService implements OnModuleInit, OnModuleDestroy {
       }
       const finalSeq = followUpSeq ?? moveSeq ?? diceSeq ?? loaded.seq;
       loaded.seq = finalSeq;
+      // Snapshot the emit list BEFORE the standings sync below
+      // stamps results onto the cached rows: the timeout's own
+      // events (dice / move / turn / match end) go to every player
+      // still active at timeout time — including the winner and
+      // losers of a match the timeout just ended — and never to a
+      // player forfeited earlier.
+      const memberIds = this.activeMemberIds(loaded);
       if (matchEnded) {
         loaded.match.status = 'completed';
         loaded.match.winnerId = winnerId;
@@ -1241,7 +1291,6 @@ export class MatchService implements OnModuleInit, OnModuleDestroy {
       }
       this.syncPlayerRow(loaded, playerId, { missedTurns: missed });
       this.games.set(matchId, loaded);
-      const memberIds = loaded.seats.map((s) => s.userId);
       const deadlineIso = matchEnded ? null : newDeadline.toISOString();
       if (rolledValue !== null) {
         await this.broadcaster.emitGameEvent(
@@ -1293,6 +1342,7 @@ export class MatchService implements OnModuleInit, OnModuleDestroy {
             snapshot: after.toJson(),
           }),
         );
+        await this.closeMatchRoom(loaded.roomId);
         return 'applied';
       }
       // 3 consecutive missed turns forfeits the player (BR-15).
@@ -1437,7 +1487,7 @@ export class MatchService implements OnModuleInit, OnModuleDestroy {
         });
       }
       this.games.set(matchId, loaded);
-      const memberIds = loaded.seats.map((s) => s.userId);
+      const memberIds = this.activeMemberIds(loaded);
       await this.broadcaster.emitGameEvent(
         loaded.roomId,
         memberIds,
@@ -1654,6 +1704,11 @@ export class MatchService implements OnModuleInit, OnModuleDestroy {
       );
       if (retried) return retried;
       loaded.seq = seq + (desc.turnChangedPlayerId || desc.winnerId ? 1 : 0);
+      // Snapshot the emit list before the match-end bookkeeping
+      // below: the move's events go to every player still active
+      // at move time (a winning move's `match:ended` included) and
+      // never to a player forfeited earlier.
+      const memberIds = this.activeMemberIds(loaded);
       if (desc.winnerId !== null) {
         loaded.match.status = 'completed';
         loaded.match.winnerId = desc.winnerId;
@@ -1670,7 +1725,6 @@ export class MatchService implements OnModuleInit, OnModuleDestroy {
         });
       }
       this.games.set(matchId, loaded);
-      const memberIds = loaded.seats.map((s) => s.userId);
       await this.broadcaster.emitGameEvent(
         loaded.roomId,
         memberIds,
@@ -1706,6 +1760,7 @@ export class MatchService implements OnModuleInit, OnModuleDestroy {
             snapshot: after.toJson(),
           }),
         );
+        await this.closeMatchRoom(loaded.roomId);
       }
       if (wasDisconnected) {
         await this.broadcaster.emitGameEvent(
@@ -1752,6 +1807,57 @@ export class MatchService implements OnModuleInit, OnModuleDestroy {
         .filter((p) => p.result === 'forfeit')
         .map((p) => p.seat),
     );
+  }
+
+  /**
+   * User ids that still hold an ACTIVE seat (no result recorded).
+   * F3 remediation: every game broadcast is addressed to this list,
+   * never to all seats — a forfeited player's sockets must receive
+   * nothing further (except the two terminal cases in
+   * `forfeitNotifyIds`). Callers snapshot this BEFORE stamping
+   * results onto the cached rows, so a match-ending transition
+   * still reaches its winner and losers.
+   */
+  private activeMemberIds(loaded: LoadedGame): string[] {
+    return loaded.seats
+      .filter((s) => this.playerRow(loaded, s.userId)?.result == null)
+      .map((s) => s.userId);
+  }
+
+  /**
+   * Notify list for a forfeit: the forfeiting player plus every
+   * player still active at forfeit time. The forfeiter hears
+   * `player:forfeited` once and, when the match ends as a direct
+   * result of their forfeit, the terminal `match:ended` — players
+   * forfeited earlier hear neither.
+   */
+  private forfeitNotifyIds(loaded: LoadedGame, userId: string): string[] {
+    return loaded.seats
+      .filter(
+        (s) =>
+          s.userId === userId ||
+          this.playerRow(loaded, s.userId)?.result == null,
+      )
+      .map((s) => s.userId);
+  }
+
+  /**
+   * Close a finished match's room (F3 remediation — SDD "closes
+   * the room"): the room row flips to `closed` and every socket is
+   * evicted from `room:{roomId}`. Called AFTER the `match:ended`
+   * broadcast. Best-effort: without a RoomsService (unit tests
+   * constructing MatchService directly) the row close is skipped
+   * and logged; eviction failures never throw into the caller.
+   */
+  private async closeMatchRoom(roomId: string): Promise<void> {
+    try {
+      await this.roomsService?.closeRoom(roomId);
+    } catch (err) {
+      this.logger.warn(
+        `Closing room ${roomId} after match end failed: ${(err as Error).message}`,
+      );
+    }
+    await this.broadcaster.evictRoom(roomId);
   }
 
   /**

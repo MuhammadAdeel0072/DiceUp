@@ -2,64 +2,8 @@ import 'package:diceup/data/online/auth_models.dart';
 import 'package:diceup/data/online/game_socket_client.dart';
 import 'package:diceup/domain/online/connection_state.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:socket_io_client/socket_io_client.dart' as io;
 
-/// A scriptable stand-in for [io.Socket]: records handlers and emits,
-/// fires `connect` / `connect_error` / `disconnect` on demand. The
-/// production socket is never constructed in these tests.
-class FakeSocket extends Fake implements io.Socket {
-  bool failConnect = false;
-
-  @override
-  bool connected = false;
-
-  final Map<String, List<Function>> handlers = {};
-  final List<(String, dynamic)> emitted = [];
-
-  @override
-  Function() on(String event, Function handler) {
-    (handlers[event] ??= []).add(handler);
-    return () {};
-  }
-
-  @override
-  void emit(String event, [dynamic data]) {
-    emitted.add((event, data));
-  }
-
-  @override
-  io.Socket connect() {
-    if (failConnect) {
-      connected = false;
-      for (final handler in handlers['connect_error'] ?? []) {
-        handler(<String, Object?>{
-          'success': false,
-          'error': <String, Object?>{
-            'code': 'UNAUTHORIZED',
-            'message': 'Invalid or expired access token.',
-          },
-        });
-      }
-      return this;
-    }
-    connected = true;
-    for (final handler in handlers['connect'] ?? []) {
-      handler(null);
-    }
-    return this;
-  }
-
-  @override
-  void dispose() {
-    connected = false;
-  }
-
-  void fire(String event, dynamic data) {
-    for (final handler in handlers[event] ?? []) {
-      handler(data);
-    }
-  }
-}
+import 'fakes.dart';
 
 void main() {
   const baseUrl = 'http://127.0.0.1:3000/v1';
@@ -391,4 +335,283 @@ void main() {
       expect(client.isConnected, isFalse);
     },
   );
+
+  // -- F2: event-buffer gap recovery ------------------------------------
+  //
+  // The buffer never heals from a gap on its own (the missed event is
+  // never re-sent): only a `match:state` snapshot resyncs it. These
+  // tests drive the real client over [FakeSocket].
+
+  Future<(GameSocketClient, FakeSocket)> connectedClient() async {
+    final fake = FakeSocket();
+    final client = GameSocketClient(socketFactory: (_, _) => fake);
+    await client.connect(baseUrl: baseUrl, token: 'access-token');
+    return (client, fake);
+  }
+
+  Future<void> settle() async {
+    for (var i = 0; i < 3; i++) {
+      await Future<void>.delayed(Duration.zero);
+    }
+  }
+
+  Map<String, Object?> diceRolled(int seq, {int value = 3}) =>
+      <String, Object?>{
+        'matchId': 'match-1',
+        'playerId': 'a',
+        'value': value,
+        'seq': seq,
+      };
+
+  Map<String, Object?> tokenMoved(int seq, {String tokenId = '0:0'}) =>
+      <String, Object?>{'matchId': 'match-1', 'tokenId': tokenId, 'seq': seq};
+
+  Map<String, Object?> snapshot(int seq) => <String, Object?>{
+    'matchId': 'match-1',
+    'seq': seq,
+  };
+
+  test(
+    'F2: gap then snapshot resyncs the buffer and later events flow',
+    () async {
+      final (client, fake) = await connectedClient();
+      final dice = <Map<String, Object?>>[];
+      final moved = <Map<String, Object?>>[];
+      client.onDiceRolled.listen(dice.add);
+      client.onTokenMoved.listen(moved.add);
+      fake.fire('dice:rolled', diceRolled(1));
+      fake.fire('dice:rolled', diceRolled(2, value: 5));
+      await settle();
+      expect(dice, hasLength(2));
+      // seq 3 never arrives: seq 4 gaps and is dropped, and the next
+      // gapped event does NOT emit a second snapshot ask.
+      fake.fire('dice:rolled', diceRolled(4, value: 2));
+      fake.fire('dice:rolled', diceRolled(5, value: 6));
+      await settle();
+      expect(dice, hasLength(2));
+      expect(fake.stateRequests, [
+        {'matchId': 'match-1', 'lastSeq': 2},
+      ]);
+      // The snapshot heals the buffer: the next event applies, and the
+      // gapped seqs are duplicates now, not a new gap.
+      fake.fire('match:state', snapshot(4));
+      fake.fire('token:moved', tokenMoved(5));
+      await settle();
+      expect(moved, hasLength(1));
+      fake.fire('dice:rolled', diceRolled(4, value: 2));
+      fake.fire('dice:rolled', diceRolled(3, value: 1));
+      await settle();
+      expect(dice, hasLength(2));
+      expect(fake.stateRequests, hasLength(1));
+    },
+  );
+
+  test('F2: the first snapshot seeds the buffer (no spurious gap)', () async {
+    final (client, fake) = await connectedClient();
+    final dice = <Map<String, Object?>>[];
+    client.onDiceRolled.listen(dice.add);
+    fake.fire('match:state', snapshot(1));
+    fake.fire('dice:rolled', diceRolled(2, value: 4));
+    await settle();
+    expect(dice, hasLength(1));
+    expect(fake.stateRequests, isEmpty);
+  });
+
+  test('F2: reconnect with missed events recovers via the snapshot', () async {
+    final (client, fake) = await connectedClient();
+    final dice = <Map<String, Object?>>[];
+    client.onDiceRolled.listen(dice.add);
+    fake.fire('match:started', <String, Object?>{
+      'matchId': 'match-1',
+      'roomId': 'room-1',
+      'seats': [
+        <String, Object?>{'userId': 'a', 'seat': 0, 'colour': 'red'},
+      ],
+      'rulesetVersion': '1.0.0',
+    });
+    fake.fire('dice:rolled', diceRolled(1));
+    await settle();
+    expect(dice, hasLength(1));
+    fake.connected = false;
+    fake.fire('disconnect', null);
+    expect(client.connectionState, GameSocketConnectionState.reconnecting);
+    fake.connect();
+    expect(client.connectionState, GameSocketConnectionState.connected);
+    // Reconnect re-asks from the last applied seq.
+    expect(fake.stateRequests, [
+      {'matchId': 'match-1', 'lastSeq': 1},
+    ]);
+    // Two rolls happened while away (seq 2, 3): the snapshot covers
+    // them, the buffer resyncs, and the next roll flows.
+    fake.fire('match:state', snapshot(3));
+    fake.fire('dice:rolled', diceRolled(4, value: 6));
+    await settle();
+    expect(dice, hasLength(2));
+    expect(fake.stateRequests, hasLength(1));
+  });
+
+  test(
+    'F2: an out-of-order event is dropped, not held, until the snapshot',
+    () async {
+      final (client, fake) = await connectedClient();
+      final moved = <Map<String, Object?>>[];
+      client.onTokenMoved.listen(moved.add);
+      // seq 3 arrives before seq 2: a gap, dropped — and seq 2 arriving
+      // next is still a gap (the buffer never holds events).
+      fake.fire('token:moved', tokenMoved(3));
+      fake.fire('token:moved', tokenMoved(2));
+      await settle();
+      expect(moved, isEmpty);
+      expect(fake.stateRequests, [
+        {'matchId': 'match-1', 'lastSeq': 0},
+      ]);
+      fake.fire('match:state', snapshot(3));
+      fake.fire('token:moved', tokenMoved(4, tokenId: '0:1'));
+      await settle();
+      expect(moved, hasLength(1));
+      expect(fake.stateRequests, hasLength(1));
+    },
+  );
+
+  test('F2: duplicates after resync are not double-applied', () async {
+    final (client, fake) = await connectedClient();
+    final dice = <Map<String, Object?>>[];
+    client.onDiceRolled.listen(dice.add);
+    fake.fire('dice:rolled', diceRolled(1));
+    fake.fire('dice:rolled', diceRolled(2, value: 5));
+    await settle();
+    fake.fire('dice:rolled', diceRolled(4, value: 2));
+    await settle();
+    expect(dice, hasLength(2));
+    fake.fire('match:state', snapshot(4));
+    fake.fire('dice:rolled', diceRolled(4, value: 2));
+    fake.fire('dice:rolled', diceRolled(3, value: 1));
+    fake.fire('dice:rolled', diceRolled(5, value: 6));
+    await settle();
+    expect(dice, hasLength(3));
+    expect(dice[2]['seq'], 5);
+  });
+
+  test('F2: presence events are not sequenced', () async {
+    final (client, fake) = await connectedClient();
+    final disconnected = <Map<String, Object?>>[];
+    final reconnected = <Map<String, Object?>>[];
+    final dice = <Map<String, Object?>>[];
+    client.onPlayerDisconnected.listen(disconnected.add);
+    client.onPlayerReconnected.listen(reconnected.add);
+    client.onDiceRolled.listen(dice.add);
+    fake.fire('match:state', snapshot(1));
+    // Normal case: the presence seq equals the buffer's lastSeq —
+    // sequenced routing would drop it as stale.
+    fake.fire('player:disconnected', <String, Object?>{
+      'matchId': 'match-1',
+      'playerId': 'b',
+      'graceEndsAt': '2026-11-28T12:01:00.000Z',
+      'seq': 1,
+    });
+    fake.fire('player:reconnected', <String, Object?>{
+      'matchId': 'match-1',
+      'playerId': 'b',
+      'seq': 1,
+    });
+    await settle();
+    expect(disconnected, hasLength(1));
+    expect(reconnected, hasLength(1));
+    // Exactly one behind: the presence seq is the next gameplay seq.
+    // It must NOT consume it — the real seq-2 event still applies.
+    fake.fire('player:disconnected', <String, Object?>{
+      'matchId': 'match-1',
+      'playerId': 'b',
+      'graceEndsAt': '2026-11-28T12:01:00.000Z',
+      'seq': 2,
+    });
+    await settle();
+    expect(disconnected, hasLength(2));
+    fake.fire('dice:rolled', diceRolled(2, value: 4));
+    await settle();
+    expect(dice, hasLength(1));
+    expect(fake.stateRequests, isEmpty);
+  });
+
+  test(
+    'F2: STALE_STATE rejection resets the buffer and re-requests from 0',
+    () async {
+      final (client, fake) = await connectedClient();
+      final dice = <Map<String, Object?>>[];
+      final rejected = <Map<String, Object?>>[];
+      client.onDiceRolled.listen(dice.add);
+      client.onActionRejected.listen(rejected.add);
+      fake.fire('dice:rolled', diceRolled(1));
+      fake.fire('dice:rolled', diceRolled(2, value: 5));
+      await settle();
+      fake.fire('dice:rolled', diceRolled(4, value: 2));
+      await settle();
+      expect(fake.stateRequests, [
+        {'matchId': 'match-1', 'lastSeq': 2},
+      ]);
+      fake.fire('action:rejected', <String, Object?>{
+        'matchId': 'match-1',
+        'code': 'STALE_STATE',
+        'message': 'Stale state.',
+      });
+      await settle();
+      expect(rejected, hasLength(1));
+      expect(rejected[0]['code'], 'STALE_STATE');
+      expect(fake.stateRequests, [
+        {'matchId': 'match-1', 'lastSeq': 2},
+        {'matchId': 'match-1', 'lastSeq': 0},
+      ]);
+      // The fresh snapshot resyncs the reset buffer from scratch.
+      fake.fire('match:state', snapshot(2));
+      fake.fire('dice:rolled', diceRolled(3, value: 1));
+      await settle();
+      expect(dice, hasLength(3));
+      expect(fake.stateRequests, hasLength(2));
+    },
+  );
+
+  test('F2: match:ended still lands while the buffer is wedged', () async {
+    final (client, fake) = await connectedClient();
+    final dice = <Map<String, Object?>>[];
+    final ended = <Map<String, Object?>>[];
+    client.onDiceRolled.listen(dice.add);
+    client.onMatchEnded.listen(ended.add);
+    fake.fire('dice:rolled', diceRolled(1));
+    fake.fire('dice:rolled', diceRolled(3, value: 1));
+    await settle();
+    expect(fake.stateRequests, [
+      {'matchId': 'match-1', 'lastSeq': 1},
+    ]);
+    fake.fire('match:ended', <String, Object?>{
+      'matchId': 'match-1',
+      'winnerId': 'a',
+      'standings': const <Map<String, Object?>>[],
+      'seq': 4,
+    });
+    await settle();
+    expect(ended, hasLength(1));
+    // The ended match's buffer is gone: a re-entered match starts
+    // from seq 1 instead of inheriting the wedge.
+    fake.fire('dice:rolled', diceRolled(1));
+    await settle();
+    expect(dice, hasLength(2));
+    expect(fake.stateRequests, hasLength(1));
+  });
+
+  test('F2: manual disconnect clears the buffer', () async {
+    final (client, fake) = await connectedClient();
+    final dice = <Map<String, Object?>>[];
+    client.onDiceRolled.listen(dice.add);
+    fake.fire('dice:rolled', diceRolled(1));
+    fake.fire('dice:rolled', diceRolled(2, value: 5));
+    await settle();
+    expect(dice, hasLength(2));
+    await client.disconnect();
+    expect(client.connectionState, GameSocketConnectionState.disconnected);
+    await client.connect(baseUrl: baseUrl, token: 'access-token');
+    fake.fire('dice:rolled', diceRolled(1));
+    await settle();
+    expect(dice, hasLength(3));
+    expect(fake.stateRequests, isEmpty);
+  });
 }

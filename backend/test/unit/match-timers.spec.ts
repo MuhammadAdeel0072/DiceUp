@@ -28,6 +28,10 @@ import {
   dropScratchDb,
   migrateScratchDb,
 } from '../integration/test-helpers';
+import {
+  insertRecordedEvents,
+  nearWinSetup,
+} from '../integration/gameplay-helpers';
 
 jest.setTimeout(120000);
 
@@ -182,6 +186,24 @@ describe('MatchService timers / grace / forfeit / recovery (Stage 6)', () => {
       type ? [matchId, type] : [matchId],
     );
     return Number(rows[0].n);
+  }
+
+  /** Ordered seq_no values in the log (F1: must always be 1..N). */
+  async function seqNos(matchId: string): Promise<number[]> {
+    const rows = await ds.query(
+      `SELECT "seq_no" AS "seq" FROM "move_events" WHERE "match_id" = $1 ORDER BY "seq_no" ASC`,
+      [matchId],
+    );
+    return rows.map((r: { seq: number }) => Number(r.seq));
+  }
+
+  /** Ordered event types in the log (F1: pairs each seq with its row). */
+  async function eventTypes(matchId: string): Promise<string[]> {
+    const rows = await ds.query(
+      `SELECT "type" FROM "move_events" WHERE "match_id" = $1 ORDER BY "seq_no" ASC`,
+      [matchId],
+    );
+    return rows.map((r: { type: string }) => r.type);
   }
 
   beforeAll(async () => {
@@ -424,6 +446,8 @@ describe('MatchService timers / grace / forfeit / recovery (Stage 6)', () => {
     );
     expect((dice[0].payload as { value: number }).value).toBe(6);
     expect((await playerRow(matchId, users[0].id)).missedTurns).toBe(1);
+    // F1: roll-only timeout is contiguous too ([1,2,3] dice+move).
+    expect(await seqNos(matchId)).toEqual([1, 2, 3]);
     const row = await matchRow(matchId);
     expect(row.turnEpoch).toBe(2);
     expect(row.turnEndsAt!.getTime()).toBeGreaterThan(Date.now());
@@ -441,6 +465,13 @@ describe('MatchService timers / grace / forfeit / recovery (Stage 6)', () => {
     expect(await fresh.processTurnTimeout(matchId)).toBe('applied');
     expect(await countEvents(matchId, 'dice_rolled')).toBe(1);
     expect(await countEvents(matchId, 'token_moved')).toBe(0);
+    // F1: roll-only timeout with no legal move ([1,2,3] dice+turn).
+    expect(await seqNos(matchId)).toEqual([1, 2, 3]);
+    expect(await eventTypes(matchId)).toEqual([
+      'match_started',
+      'dice_rolled',
+      'turn_changed',
+    ]);
     const state = (await fresh.getMatchState(matchId, users[0].id)) as {
       snapshot: { currentPlayerIndex: number };
     };
@@ -470,6 +501,175 @@ describe('MatchService timers / grace / forfeit / recovery (Stage 6)', () => {
     expect([a, b].sort()).toEqual(['applied', 'not-due']);
     expect(await countEvents(matchId, 'dice_rolled')).toBe(1);
     expect(await countEvents(matchId, 'token_moved')).toBe(1);
+  });
+
+  // -- F1: move-only timeout seq contiguity -------------------------------
+
+  it('move-only timeout writes contiguous seqs (no dice slot reserved)', async () => {
+    const { matchId, users } = await startMatch();
+    const svc = service([6]);
+    await svc.rollDice(matchId, users[0].id, randomUUID()); // seq 2
+    await setTurnPast(matchId);
+    expect(await service([6]).processTurnTimeout(matchId)).toBe('applied');
+    // Before the fix the move landed at seq 4 (a dice slot was
+    // reserved even though no dice row was written) — seq 3 was
+    // never written. Now the move takes the very next seq.
+    expect(await seqNos(matchId)).toEqual([1, 2, 3]);
+    expect(await eventTypes(matchId)).toEqual([
+      'match_started',
+      'dice_rolled',
+      'token_moved',
+    ]);
+    expect((await playerRow(matchId, users[0].id)).missedTurns).toBe(1);
+  });
+
+  it('move-only timeout passing the turn writes move then turn_changed', async () => {
+    const { matchId, users } = await startMatch();
+    // Host rolls 6 + releases (extra turn), then rolls 2: the
+    // timeout's auto-move passes the turn to the guest.
+    await service([6]).rollDice(matchId, users[0].id, randomUUID());
+    await service([6]).moveToken(matchId, users[0].id, '0:0', randomUUID());
+    await service([2]).rollDice(matchId, users[0].id, randomUUID());
+    await setTurnPast(matchId);
+    expect(await service([2]).processTurnTimeout(matchId)).toBe('applied');
+    expect(await seqNos(matchId)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(await eventTypes(matchId)).toEqual([
+      'match_started',
+      'dice_rolled',
+      'token_moved',
+      'dice_rolled',
+      'token_moved',
+      'turn_changed',
+    ]);
+    expect((await playerRow(matchId, users[0].id)).missedTurns).toBe(1);
+  });
+
+  it('move-only timeout ending the match writes match_ended at the last seq', async () => {
+    const { matchId, users } = await startMatch();
+    const setup = nearWinSetup([
+      { userId: users[0].id, seat: 0, colour: 'red', name: users[0].username },
+      {
+        userId: users[1].id,
+        seat: 1,
+        colour: 'green',
+        name: users[1].username,
+      },
+    ]);
+    await insertRecordedEvents(ds, matchId, setup.events);
+    const recordedLastSeq = setup.events.length + 1;
+    // Host rolls 1 manually; the timeout auto-moves the token at
+    // step 55 home and wins.
+    await service([1]).rollDice(matchId, users[0].id, randomUUID());
+    await setTurnPast(matchId);
+    expect(await service([1]).processTurnTimeout(matchId)).toBe('applied');
+    const seqs = await seqNos(matchId);
+    expect(seqs).toEqual(
+      Array.from({ length: recordedLastSeq + 3 }, (_, i) => i + 1),
+    );
+    const types = await eventTypes(matchId);
+    expect(types[types.length - 2]).toBe('token_moved');
+    expect(types[types.length - 1]).toBe('match_ended');
+    const row = await matchRow(matchId);
+    expect(row.status).toBe('completed');
+    expect(row.winnerId).toBe(users[0].id);
+  });
+
+  it('exactly one move-only timeout transition under concurrent firings', async () => {
+    const { matchId, users } = await startMatch();
+    const svc = service([6]);
+    await svc.rollDice(matchId, users[0].id, randomUUID()); // seq 2
+    await setTurnPast(matchId);
+    const [a, b] = await Promise.all([
+      service([6]).processTurnTimeout(matchId),
+      service([6]).processTurnTimeout(matchId),
+    ]);
+    expect([a, b].sort()).toEqual(['applied', 'not-due']);
+    expect(await countEvents(matchId, 'token_moved')).toBe(1);
+    expect(await seqNos(matchId)).toEqual([1, 2, 3]);
+    expect((await playerRow(matchId, users[0].id)).missedTurns).toBe(1);
+  });
+
+  it('timeout racing a concurrent manual move applies exactly one transition', async () => {
+    const { matchId, users } = await startMatch();
+    const svc = service([6]);
+    await svc.rollDice(matchId, users[0].id, randomUUID()); // seq 2
+    await setTurnPast(matchId);
+    const results = await Promise.allSettled([
+      service([6]).processTurnTimeout(matchId),
+      svc.moveToken(matchId, users[0].id, '0:0', randomUUID()),
+    ]);
+    // Exactly one token_moved, contiguous log — the loser changed
+    // nothing.
+    expect(await countEvents(matchId, 'token_moved')).toBe(1);
+    expect(await seqNos(matchId)).toEqual([1, 2, 3]);
+    const timeout = results[0];
+    const manual = results[1];
+    const timeoutWon =
+      timeout.status === 'fulfilled' && timeout.value === 'applied';
+    const manualWon = manual.status === 'fulfilled';
+    expect(timeoutWon).not.toBe(manualWon);
+    if (manualWon) {
+      // Timeout lost: the manual move re-armed the deadline.
+      expect(timeout).toEqual({ status: 'fulfilled', value: 'not-due' });
+    } else {
+      // Manual move lost: the turn had already advanced past it.
+      expect(manual.status).toBe('rejected');
+      expect(codeOf((manual as PromiseRejectedResult).reason)).toBe(
+        'INVALID_STATE',
+      );
+    }
+    const state = (await service([6]).getMatchState(matchId, users[0].id)) as {
+      snapshot: { players: Array<{ tokens: Array<{ stepsTaken: number }> }> };
+    };
+    expect(state.snapshot.players[0].tokens[0].stepsTaken).toBe(1);
+  });
+
+  it('mixed manual + timeout play keeps the full log contiguous 1..N', async () => {
+    const { matchId, users } = await startMatch();
+    await service([6]).rollDice(matchId, users[0].id, randomUUID()); // 2
+    await service([6]).moveToken(matchId, users[0].id, '0:0', randomUUID()); // 3
+    await service([2]).rollDice(matchId, users[0].id, randomUUID()); // 4
+    await setTurnPast(matchId);
+    expect(await service([2]).processTurnTimeout(matchId)).toBe('applied'); // 5, 6
+    await service([2]).rollDice(matchId, users[1].id, randomUUID()); // 7, 8
+    await service([6]).rollDice(matchId, users[0].id, randomUUID()); // 9
+    await service([6]).moveToken(matchId, users[0].id, '0:0', randomUUID()); // 10
+    expect(await seqNos(matchId)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(await eventTypes(matchId)).toEqual([
+      'match_started',
+      'dice_rolled',
+      'token_moved',
+      'dice_rolled',
+      'token_moved',
+      'turn_changed',
+      'dice_rolled',
+      'turn_changed',
+      'dice_rolled',
+      'token_moved',
+    ]);
+  });
+
+  it('a failed timeout leaves no partial rows; the next timeout applies cleanly', async () => {
+    const { matchId, users } = await startMatch();
+    await setTurnPast(matchId);
+    const svc = service([6]);
+    const spy = jest.spyOn(
+      svc as unknown as {
+        runGameTransaction: (...args: unknown[]) => Promise<unknown>;
+      },
+      'runGameTransaction',
+    );
+    spy.mockRejectedValueOnce(new Error('injected transaction failure'));
+    await expect(svc.processTurnTimeout(matchId)).rejects.toThrow(
+      'injected transaction failure',
+    );
+    expect(await countEvents(matchId)).toBe(1); // only match_started
+    // A fresh instance (empty cache → replay from the log) applies
+    // the timeout cleanly, with contiguous seqs and one miss.
+    expect(await service([6]).processTurnTimeout(matchId)).toBe('applied');
+    expect(await seqNos(matchId)).toEqual([1, 2, 3]);
+    expect((await playerRow(matchId, users[0].id)).missedTurns).toBe(1);
+    spy.mockRestore();
   });
 
   it('a manual roll resets the consecutive missed-turn count', async () => {

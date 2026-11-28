@@ -742,7 +742,7 @@ describe('gameplay socket (real PostgreSQL + real Redis)', () => {
   });
 
   it('match completion: winner, standings and the persisted result', async () => {
-    const { matchId, host, guest, hostSocket, guestSocket } =
+    const { matchId, roomId, host, guest, hostSocket, guestSocket } =
       await startMatch();
     const setup = nearWinSetup([
       { userId: host.userId, seat: 0, colour: 'red', name: host.username },
@@ -837,6 +837,36 @@ describe('gameplay socket (real PostgreSQL + real Redis)', () => {
     const finished = nextRejected(hostSocket);
     hostSocket.emit('dice:roll', { matchId, requestId: randomUUID() });
     expect((await finished).code).toBe('MATCH_FINISHED');
+
+    // F3: match completion closes the room (SDD §9.2) — the room
+    // row is closed and both sockets are evicted, so no further
+    // room or game event reaches either of them.
+    const roomRows = await ds.query(
+      `SELECT "status", "closed_at" AS "closedAt" FROM "rooms" WHERE "id" = $1`,
+      [roomId],
+    );
+    expect(roomRows[0].status).toBe('closed');
+    expect(roomRows[0].closedAt).not.toBeNull();
+    const hostRoomQuiet = collectFor(hostSocket, 'room:updated', 500);
+    const guestRoomQuiet = collectFor(guestSocket, 'room:updated', 500);
+    const hostGameQuiet = collectFor(hostSocket, 'dice:rolled', 500);
+    const guestGameQuiet = collectFor(guestSocket, 'dice:rolled', 500);
+    expect(await hostRoomQuiet).toHaveLength(0);
+    expect(await guestRoomQuiet).toHaveLength(0);
+    expect(await hostGameQuiet).toHaveLength(0);
+    expect(await guestGameQuiet).toHaveLength(0);
+    // A fresh socket can still read the final state (read-only —
+    // state:request does not re-subscribe it to the room).
+    const fresh = await connect(host.accessToken);
+    const state = once<{
+      seq: number;
+      snapshot: { phase: string; winnerIndex: number };
+    }>(fresh.client, 'match:state');
+    fresh.client.emit('state:request', { matchId, lastSeq: finalSeq });
+    const snapshot = await state;
+    expect(snapshot.seq).toBe(finalSeq);
+    expect(snapshot.snapshot.phase).toBe('finished');
+    expect(snapshot.snapshot.winnerIndex).toBe(0);
   });
 
   it('state:request with a lastSeq ahead of the server is rejected', async () => {

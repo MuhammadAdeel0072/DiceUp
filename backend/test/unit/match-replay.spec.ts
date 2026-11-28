@@ -81,6 +81,21 @@ describe('replayMatchEvents', () => {
     expect(game.state.lastRollHadNoLegalMove).toBe(true);
   });
 
+  it('replays a legacy holed log (seqs 1,2,4) to the live state', () => {
+    // F1 known data condition: move-only timeouts written before
+    // the fix reserved a dice slot that was never written, so live
+    // logs may hold a hole (here: the move at seq 4, seq 3 absent).
+    // Replay is driven by row ORDER, not by seq contiguity — the
+    // holed log reproduces exactly the state the contiguous log
+    // would: token released, extra roll pending for the same player.
+    const holed = replay([started, dice(2, 6), move(4, '0:0')]);
+    const contiguous = replay([started, dice(2, 6), move(3, '0:0')]);
+    expect(holed.state.players[0].tokens[0].stepsTaken).toBe(1);
+    expect(holed.state.phase).toBe('awaitingRoll');
+    expect(holed.state.currentPlayerIndex).toBe(0);
+    expect(holed.state.toJson()).toEqual(contiguous.state.toJson());
+  });
+
   it('reproduces the live snapshot exactly (same startedAt)', () => {
     const live = LudoGame.newMatch({
       seats: seats.map((s) => ({

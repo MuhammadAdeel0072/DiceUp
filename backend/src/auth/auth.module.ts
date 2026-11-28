@@ -7,6 +7,7 @@ import { ScheduleModule } from '@nestjs/schedule';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import type { AppConfig } from '../config/configuration';
 import { AccountStatusGuard } from '../common/guards/account-status.guard';
+import { EmailVerifiedGuard } from '../common/guards/email-verified.guard';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
 import { RateLimitGuard } from '../common/rate-limit/rate-limit.guard';
@@ -35,9 +36,11 @@ import { TokenService } from './token.service';
  *
  * Global guards are registered here in chain order (APP_GUARD):
  * JwtAuthGuard (token + sid session check) → AccountStatusGuard →
- * RolesGuard → RateLimitGuard (needs the user attached by the first).
- * They apply to every route in the app, including Users and Health —
- * public routes opt out explicitly with @Public().
+ * EmailVerifiedGuard (unverified refused; @SkipEmailVerified() exempts
+ * POST /auth/logout only) → RolesGuard → RateLimitGuard (needs the
+ * user attached by the first). They apply to every route in the app,
+ * including Users and Health — public routes opt out explicitly with
+ * @Public().
  */
 @Module({
   imports: [
@@ -67,6 +70,7 @@ import { TokenService } from './token.service';
     JwtStrategy,
     { provide: APP_GUARD, useClass: JwtAuthGuard },
     { provide: APP_GUARD, useClass: AccountStatusGuard },
+    { provide: APP_GUARD, useClass: EmailVerifiedGuard },
     { provide: APP_GUARD, useClass: RolesGuard },
     { provide: APP_GUARD, useClass: RateLimitGuard },
   ],

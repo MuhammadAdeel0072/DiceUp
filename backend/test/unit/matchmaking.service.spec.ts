@@ -45,7 +45,7 @@ describe('MatchmakingService (real PostgreSQL + real Redis)', () => {
     return undefined;
   }
 
-  async function makeUser(): Promise<{ id: string }> {
+  async function makeUser(verified = true): Promise<{ id: string }> {
     const tag = randomUUID().slice(0, 8);
     const user = await ds.getRepository(User).save(
       ds.getRepository(User).create({
@@ -53,7 +53,7 @@ describe('MatchmakingService (real PostgreSQL + real Redis)', () => {
         username: `mm_${tag}`,
         passwordHash: 'x',
         status: 'active',
-        emailVerifiedAt: new Date(),
+        emailVerifiedAt: verified ? new Date() : null,
       }),
     );
     await ds.getRepository(Profile).save(
@@ -211,6 +211,44 @@ describe('MatchmakingService (real PostgreSQL + real Redis)', () => {
     for (const r of matched) {
       if (!r.matched) continue;
       expect(r.room.members).toHaveLength(4);
+    }
+  });
+
+  it('an unverified joiner never forms a poison group (F4)', async () => {
+    // Service-level: the grouping re-check treats the unverified
+    // user as ineligible — no room is created from the group.
+    const users = await Promise.all([
+      makeUser(true),
+      makeUser(true),
+      makeUser(true),
+      makeUser(false),
+    ]);
+    const created = await rooms.createRoomForMatchmaking(
+      users.map((u) => u.id),
+    );
+    expect(created).toEqual({ ineligible: [users[3].id] });
+    const roomsBefore = await ds.query(`SELECT COUNT(*) AS "n" FROM "rooms"`);
+    const roomsBeforeCount = Number(roomsBefore[0].n);
+    // End to end through join(): the group dissolves, the three
+    // verified players are re-queued and keep waiting, the
+    // unverified player is dropped from the queue, no room forms.
+    for (const u of users.slice(0, 3)) {
+      await expect(matchmaking.join(u.id)).resolves.toMatchObject({
+        matched: false,
+      });
+    }
+    const fourth = await matchmaking.join(users[3].id);
+    expect(fourth).toMatchObject({ matched: false });
+    expect(await redis.zcard(REDIS_KEYS.matchmakingQueue)).toBe(3);
+    const roomsAfter = await ds.query(`SELECT COUNT(*) AS "n" FROM "rooms"`);
+    expect(Number(roomsAfter[0].n)).toBe(roomsBeforeCount);
+    await expect(matchmaking.status(users[3].id)).resolves.toMatchObject({
+      status: 'idle',
+    });
+    for (const u of users.slice(0, 3)) {
+      await expect(matchmaking.status(u.id)).resolves.toMatchObject({
+        status: 'queued',
+      });
     }
   });
 });

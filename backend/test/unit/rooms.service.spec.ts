@@ -6,7 +6,7 @@ import { buildDataSourceOptions } from '../../src/database/data-source';
 import { RoomBroadcaster } from '../../src/rooms/room-broadcaster';
 import { RoomsService } from '../../src/rooms/rooms.service';
 import { Profile } from '../../src/users/entities/profile.entity';
-import { User } from '../../src/users/entities/user.entity';
+import { User, type UserStatus } from '../../src/users/entities/user.entity';
 import {
   createScratchDb,
   dropScratchDb,
@@ -59,15 +59,21 @@ describe('RoomsService (real PostgreSQL)', () => {
     }
   }
 
-  async function makeUser(): Promise<{ id: string }> {
+  async function makeUser(overrides?: {
+    emailVerifiedAt?: Date | null;
+    status?: UserStatus;
+  }): Promise<{ id: string }> {
     const tag = randomUUID().slice(0, 8);
     const user = await ds.getRepository(User).save(
       ds.getRepository(User).create({
         email: `room-${tag}@example.com`,
         username: `room_${tag}`,
         passwordHash: 'x',
-        status: 'active',
-        emailVerifiedAt: new Date(),
+        status: overrides?.status ?? 'active',
+        emailVerifiedAt:
+          overrides?.emailVerifiedAt === undefined
+            ? new Date()
+            : overrides.emailVerifiedAt,
       }),
     );
     await ds.getRepository(Profile).save(
@@ -301,6 +307,75 @@ describe('RoomsService (real PostgreSQL)', () => {
       'INVALID_STATE',
       409,
     );
+  });
+
+  it('startMatch refuses a member who is unverified at start time (F4 defence in depth)', async () => {
+    const host = await makeUser();
+    const room = await service.createRoom(host.id, 4);
+    // Joined + ready while unverified (the REST guard would refuse
+    // them at the edge; the service must not seat them anyway).
+    const guest = await makeUser({ emailVerifiedAt: null });
+    await service.joinByCode(guest.id, room.code);
+    await service.setReady(host.id, room.id, true);
+    await service.setReady(guest.id, room.id, true);
+    await expectCode(
+      () => service.startMatch(host.id, room.id),
+      'INVALID_STATE',
+      409,
+    );
+    // Nothing was created: the room is still open, no match exists.
+    expect((await service.findRoomView(room.id))?.status).toBe('open');
+    const matches = await ds.query(
+      `SELECT COUNT(*) AS "n" FROM "matches" WHERE "room_id" = $1`,
+      [room.id],
+    );
+    expect(Number(matches[0].n)).toBe(0);
+    const players = await ds.query(
+      `SELECT COUNT(*) AS "n" FROM "match_players" p
+        JOIN "matches" m ON m."id" = p."match_id" WHERE m."room_id" = $1`,
+      [room.id],
+    );
+    expect(Number(players[0].n)).toBe(0);
+  });
+
+  it('startMatch refuses a member suspended after ready (F4 defence in depth)', async () => {
+    const host = await makeUser();
+    const room = await service.createRoom(host.id, 4);
+    const guest = await makeUser();
+    await service.joinByCode(guest.id, room.code);
+    await service.setReady(host.id, room.id, true);
+    await service.setReady(guest.id, room.id, true);
+    await ds
+      .getRepository(User)
+      .update({ id: guest.id }, { status: 'suspended' });
+    await expectCode(
+      () => service.startMatch(host.id, room.id),
+      'INVALID_STATE',
+      409,
+    );
+    expect((await service.findRoomView(room.id))?.status).toBe('open');
+    const matches = await ds.query(
+      `SELECT COUNT(*) AS "n" FROM "matches" WHERE "room_id" = $1`,
+      [room.id],
+    );
+    expect(Number(matches[0].n)).toBe(0);
+  });
+
+  it('closeRoom closes a playing room; a second close is a no-op', async () => {
+    const host = await makeUser();
+    const room = await service.createRoom(host.id, 2);
+    const guest = await makeUser();
+    await service.joinByCode(guest.id, room.code);
+    await service.setReady(host.id, room.id, true);
+    await service.setReady(guest.id, room.id, true);
+    await service.startMatch(host.id, room.id);
+    expect((await service.findRoomView(room.id))?.status).toBe('playing');
+    await service.closeRoom(room.id);
+    const closed = await service.findRoomView(room.id);
+    expect(closed?.status).toBe('closed');
+    expect(closed?.closedAt).not.toBeNull();
+    await service.closeRoom(room.id);
+    expect((await service.findRoomView(room.id))?.status).toBe('closed');
   });
 
   it('startMatch is refused while Redis is down (Stage 5, risk 5)', async () => {

@@ -32,7 +32,8 @@
   window; `POST /auth/verify-email/resend` for a new code).
 - **Login** → `POST /auth/login` with email-or-username + password.
   Unverified users *can* log in and resend, but get 403
-  `EMAIL_NOT_VERIFIED` on users routes.
+  `EMAIL_NOT_VERIFIED` on every authenticated route except logout
+  (the guard is global — see the guard chain below).
 - **Refresh** → `POST /auth/refresh` rotates the refresh token and
   returns a new pair.
 - **Logout** → `POST /auth/logout` revokes the current session; the
@@ -59,11 +60,22 @@ Global `APP_GUARD`s, in order (registered in `AuthModule`):
    register, login, refresh, verify-email, resend, forgot/reset).
 2. `AccountStatusGuard` — suspended / blocked → 403
    `ACCOUNT_SUSPENDED`; pending deletion request → 403 `FORBIDDEN`.
-3. `RolesGuard` — `@Roles('player')` (the only role in Phase 4).
-4. `RateLimitGuard` — 100/min per authenticated user.
+3. `EmailVerifiedGuard` — unverified → 403 `EMAIL_NOT_VERIFIED`.
+   Global since the Phase 5 remediation (F4): previously it was
+   controller-level on `UsersController` only, which left every
+   Phase 5 route unguarded. It reads the DB-derived
+   `emailVerified` (`JwtStrategy.validate` re-loads the user row
+   every request; the JWT `email_verified` claim is ignored), and
+   passes through when there is no principal, so all `@Public()`
+   routes are unaffected. The single exemption is logout, marked
+   `@SkipEmailVerified()` — an unverified user must be able to log
+   out (and logging out revokes the session).
+4. `RolesGuard` — `@Roles('player')` (the only role in Phase 4).
+5. `RateLimitGuard` — 100/min per authenticated user.
 
-`UsersController` additionally applies `EmailVerifiedGuard`
-(unverified → 403 `EMAIL_NOT_VERIFIED`).
+The per-controller `@UseGuards(EmailVerifiedGuard)` on
+`UsersController` was removed when the guard went global (the
+global guard covers it); its class comment says so.
 
 On login, the account-status checks run **after** a correct
 password, so a suspended account is indistinguishable from a wrong

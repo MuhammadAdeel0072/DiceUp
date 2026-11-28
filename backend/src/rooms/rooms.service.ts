@@ -252,12 +252,12 @@ export class RoomsService {
   ): Promise<{ room: RoomView } | { ineligible: string[] }> {
     const ineligible: string[] = [];
     for (const userId of userIds) {
-      const [inRoom, inMatch, active] = await Promise.all([
+      const [inRoom, inMatch, eligible] = await Promise.all([
         this.isUserInOpenRoom(userId),
         this.isUserInActiveMatch(userId),
-        this.isUserActive(userId),
+        this.isUserEligible(userId),
       ]);
-      if (inRoom || inMatch || !active) ineligible.push(userId);
+      if (inRoom || inMatch || !eligible) ineligible.push(userId);
     }
     if (ineligible.length > 0) return { ineligible };
     const code = generateRoomCode();
@@ -422,7 +422,36 @@ export class RoomsService {
     });
     const view = await this.toRoomView(room);
     this.broadcaster.emitRoomUpdated(view);
+    // Evict AFTER the commit: the leaver's sockets (all of them,
+    // on every node) leave the socket room, so no further room
+    // event reaches them. Skipped when they rejoined in the
+    // meantime (re-read at eviction time).
+    await this.broadcaster.evictUserFromRoom(roomId, userId, async () =>
+      this.isRoomMember(roomId, userId),
+    );
     return view;
+  }
+
+  /** True when the user currently holds a membership row in the room. */
+  async isRoomMember(roomId: string, userId: string): Promise<boolean> {
+    const member = await this.dataSource
+      .getRepository(RoomMember)
+      .findOne({ where: { roomId, userId } });
+    return member !== null;
+  }
+
+  /**
+   * Close a playing room (F3 remediation — match completion closes
+   * the room per SDD §9.2). Idempotent: only a `playing` room is
+   * closed; an already-closed room is left untouched.
+   */
+  async closeRoom(roomId: string): Promise<void> {
+    await this.dataSource
+      .getRepository(Room)
+      .update(
+        { id: roomId, status: 'playing' },
+        { status: 'closed', closedAt: new Date() },
+      );
   }
 
   /** Set one member's readiness (FR-46). */
@@ -527,6 +556,30 @@ export class RoomsService {
           message: 'Every player must be ready before the match starts.',
         });
       }
+      // Defence in depth (F4 remediation): the global
+      // EmailVerifiedGuard already refuses unverified users at the
+      // REST/socket edge, but a seat is a promise — re-check every
+      // member's eligibility at start time, so a member who became
+      // unverified or suspended after joining can never be seated.
+      const users = await manager.getRepository(User).find({
+        where: { id: In(members.map((m) => m.userId)) },
+      });
+      const userById = new Map(users.map((u) => [u.id, u]));
+      for (const member of members) {
+        const user = userById.get(member.userId);
+        if (
+          !user ||
+          user.emailVerifiedAt === null ||
+          user.status !== 'active'
+        ) {
+          throw new ConflictException({
+            code: ErrorCode.InvalidState,
+            message:
+              `Player ${user?.username ?? member.userId} is not eligible ` +
+              'to start: the email must be verified and the account active.',
+          });
+        }
+      }
       const match = await manager.getRepository(Match).save(
         manager.getRepository(Match).create({
           roomId,
@@ -590,24 +643,30 @@ export class RoomsService {
    * never ages out, however old it is.
    */
   async sweepEmptyRooms(): Promise<number> {
-    const result = await this.dataSource
+    const rows: Array<{ id: string }> = await this.dataSource.query(
+      `SELECT "id" FROM "rooms" r
+        WHERE "status" = 'open'
+          AND "created_at" < now() - make_interval(mins => $1)
+          AND NOT EXISTS (
+            SELECT 1 FROM "room_members" m WHERE m."room_id" = r."id"
+          )`,
+      [EMPTY_ROOM_MAX_AGE_MINUTES],
+    );
+    if (rows.length === 0) return 0;
+    const ids = rows.map((r) => r.id);
+    await this.dataSource
       .getRepository(Room)
       .createQueryBuilder()
       .update(Room)
       .set({ status: 'closed', closedAt: () => 'now()' })
-      .where(`"status" = 'open'`)
-      .andWhere(`"created_at" < now() - make_interval(mins => :minutes)`, {
-        minutes: EMPTY_ROOM_MAX_AGE_MINUTES,
-      })
-      .andWhere(
-        `NOT EXISTS (SELECT 1 FROM "room_members" m WHERE m."room_id" = "rooms"."id")`,
-      )
+      .where(`"id" IN (:...ids)`, { ids })
       .execute();
-    const closed = result.affected ?? 0;
-    if (closed > 0) {
-      this.logger.log(`Empty-room sweeper closed ${closed} room(s)`);
+    // Completeness (F3): drop any socket still sitting in the room.
+    for (const id of ids) {
+      await this.broadcaster.evictRoom(id);
     }
-    return closed;
+    this.logger.log(`Empty-room sweeper closed ${ids.length} room(s)`);
+    return ids.length;
   }
 
   // -- Helpers ---------------------------------------------------------------
@@ -645,12 +704,17 @@ export class RoomsService {
     }
   }
 
-  /** True when the user's account is active (matchmaking re-check). */
-  private async isUserActive(userId: string): Promise<boolean> {
+  /**
+   * True when the user's account is active AND the email is verified
+   * (matchmaking re-check, F4 remediation). An unverified user is
+   * ineligible for grouping: without this, an unverified joiner
+   * formed a dead group of 4 that could never start (a poison seat).
+   */
+  private async isUserEligible(userId: string): Promise<boolean> {
     const user = await this.dataSource
       .getRepository(User)
       .findOne({ where: { id: userId } });
-    return user?.status === 'active';
+    return user?.status === 'active' && user.emailVerifiedAt !== null;
   }
 
   /** Build the client view of a room (members in join order). */

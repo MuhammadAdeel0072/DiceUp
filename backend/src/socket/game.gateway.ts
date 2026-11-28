@@ -261,10 +261,25 @@ export class GameGateway
     if (active && active.roomId === payload.roomId) {
       await toWsError(() => this.matches.leaveMatch(user.id));
       await client.leave(`room:${payload.roomId}`);
+      // leaveMatch forfeits (and evicts) — this second eviction
+      // covers any socket the forfeit path missed, guarded so a
+      // rejoin is never evicted by a stale call.
+      await this.broadcaster.evictUserFromRoom(
+        payload.roomId,
+        user.id,
+        async () => this.matches.isActiveMatchPlayer(active.id, user.id),
+      );
       return;
     }
     await toWsError(() => this.rooms.leaveRoom(user.id, payload.roomId));
     await client.leave(`room:${payload.roomId}`);
+    // leaveRoom already evicts after its commit; this covers the
+    // leaver's OTHER sockets too, guarded against a rejoin.
+    await this.broadcaster.evictUserFromRoom(
+      payload.roomId,
+      user.id,
+      async () => this.rooms.isRoomMember(payload.roomId, user.id),
+    );
   }
 
   /** Set readiness (FR-46); the service broadcasts `room:updated`. */
@@ -411,7 +426,14 @@ export class GameGateway
   ): Promise<void> {
     const user = client.data.user!;
     await this.runGameIntent(client, payload.matchId, undefined, async () => {
-      await this.ensureInMatchRoom(client, payload.matchId, user.id);
+      // Read-only: deliberately does NOT join the socket to the
+      // match room (F3 remediation). Joining here re-subscribed
+      // forfeited players — `state:request` was their way back into
+      // live broadcasts. Only acting intents (dice:roll /
+      // token:move, via ensureInMatchRoom, which now rejects
+      // forfeited players) subscribe a socket. A reconnect still
+      // works: `player:reconnected` / `match:state` are direct
+      // emits to the requester, not room broadcasts.
       const state = await this.matches.requestState(
         payload.matchId,
         user.id,

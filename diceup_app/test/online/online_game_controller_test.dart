@@ -1,4 +1,10 @@
+import 'package:diceup/data/online/auth_api_client.dart';
+import 'package:diceup/data/online/auth_config.dart';
+import 'package:diceup/data/online/auth_service.dart';
+import 'package:diceup/data/online/game_api_client.dart';
 import 'package:diceup/data/online/game_models.dart';
+import 'package:diceup/data/online/game_room_service.dart';
+import 'package:diceup/data/online/game_socket_client.dart';
 import 'package:diceup/domain/online/connection_state.dart';
 import 'package:diceup/domain/engine/game_state.dart';
 import 'package:diceup/domain/engine/player.dart';
@@ -7,6 +13,8 @@ import 'package:diceup/domain/engine/token.dart';
 import 'package:diceup/presentation/providers/app_providers.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 import '../test_providers.dart';
 import 'fakes.dart';
@@ -417,4 +425,192 @@ void main() {
     expect(fakeGame.connectCalls, connects + 1);
     expect(fakeGame.requestStateCalls, requests + 1);
   });
+
+  /// A container whose game service is the REAL [GameRoomService] over
+  /// a REAL [GameSocketClient] driven by [FakeSocket] — the tests
+  /// above drive through [FakeGameRoomService], which bypasses
+  /// [OrderedEventBuffer] entirely, so buffer regressions are
+  /// invisible to them. The service's auth is a real [AuthService]
+  /// with a pre-seeded session: the fake auth's restore never seeds
+  /// the in-memory session, so it cannot supply a socket token.
+  Future<({ProviderContainer container, FakeSocket fake})>
+  realSocketContainer() async {
+    final storage = InMemoryTokenStorage();
+    await storage.saveSession(FakeAuthService.cannedSession(verified: true));
+    final serviceAuth = AuthService(
+      client: AuthApiClient(
+        config: const AuthConfig(baseUrl: 'http://127.0.0.1:1/v1'),
+        httpClient: MockClient((_) async => http.Response('{}', 500)),
+      ),
+      storage: storage,
+    );
+    await serviceAuth.restoreSession();
+    final fake = FakeSocket();
+    final service = GameRoomService(
+      auth: serviceAuth,
+      client: GameApiClient(
+        config: const AuthConfig(baseUrl: 'http://127.0.0.1:1/v1'),
+        httpClient: MockClient((_) async => http.Response('{}', 500)),
+      ),
+      socket: GameSocketClient(socketFactory: (_, _) => fake),
+    );
+    final realContainer = ProviderContainer(
+      overrides: [
+        startupResultProvider.overrideWithValue(testStartup(null)),
+        authServiceProvider.overrideWithValue(fakeAuth),
+        gameRoomServiceProvider.overrideWithValue(service),
+      ],
+    );
+    realContainer.listen(onlineGameControllerProvider(matchId), (_, _) {});
+    addTearDown(realContainer.dispose);
+    return (container: realContainer, fake: fake);
+  }
+
+  test(
+    'F2 (real socket): gap + snapshot, then an own roll clears isBusy',
+    () async {
+      final real = await realSocketContainer();
+      final realContainer = real.container;
+      final fake = real.fake;
+      OnlineGameState realState() =>
+          realContainer.read(onlineGameControllerProvider(matchId));
+      OnlineGameController realNotifier() =>
+          realContainer.read(onlineGameControllerProvider(matchId).notifier);
+
+      await realNotifier().start();
+      await settle();
+      // start() asked for the first snapshot from seq 0.
+      expect(fake.stateRequests, [
+        {'matchId': matchId, 'lastSeq': 0},
+      ]);
+      // The guest's turn first: their roll's follow-up (seq 3) arrives
+      // while seq 2 was missed — a gap, dropped, one snapshot ask.
+      fake.fire(
+        'match:state',
+        statePayload(
+          snapshotFor(currentPlayer: 1),
+          seq: 1,
+          turnPlayerId: guestId,
+        ),
+      );
+      await settle();
+      expect(realState().isMyTurn, isFalse);
+      fake.fire('turn:changed', <String, Object?>{
+        'matchId': matchId,
+        'playerId': hostId,
+        'turnEndsAt': null,
+        'seq': 3,
+      });
+      await settle();
+      expect(fake.stateRequests, [
+        {'matchId': matchId, 'lastSeq': 0},
+        {'matchId': matchId, 'lastSeq': 1},
+      ]);
+      // The snapshot heals the buffer and hands back my turn: the
+      // wedge is gone before I even roll.
+      fake.fire(
+        'match:state',
+        statePayload(snapshotFor(), seq: 3, turnPlayerId: hostId),
+      );
+      await settle();
+      expect(realState().canRoll, isTrue);
+      realNotifier().rollDice();
+      expect(realState().isBusy, isTrue);
+      expect(fake.emitted.where((e) => e.$1 == 'dice:roll'), hasLength(1));
+      // The answering roll flows now (lastSeq 3 -> 4) and clears busy.
+      fake.fire('dice:rolled', <String, Object?>{
+        'matchId': matchId,
+        'playerId': hostId,
+        'value': 5,
+        'seq': 4,
+      });
+      await settle();
+      expect(realState().isBusy, isFalse);
+      expect(realState().lastDiceValue, 5);
+      fake.fire(
+        'match:state',
+        statePayload(
+          snapshotFor(
+            phase: TurnPhase.awaitingMove,
+            lastRoll: 5,
+            token0Steps: 1,
+          ),
+          seq: 4,
+          turnPlayerId: hostId,
+        ),
+      );
+      await settle();
+      expect(realState().canMove, isTrue);
+      expect(realState().legalTokenIds, {'0:0'});
+    },
+  );
+
+  test(
+    'F2 (real socket): presence notice fires for a current client',
+    () async {
+      final real = await realSocketContainer();
+      final realContainer = real.container;
+      final fake = real.fake;
+      OnlineGameState realState() =>
+          realContainer.read(onlineGameControllerProvider(matchId));
+      OnlineGameController realNotifier() =>
+          realContainer.read(onlineGameControllerProvider(matchId).notifier);
+
+      await realNotifier().start();
+      await settle();
+      fake.fire(
+        'match:state',
+        statePayload(snapshotFor(), seq: 1, turnPlayerId: hostId),
+      );
+      await settle();
+      expect(realState().canRoll, isTrue);
+      const grace = '2026-11-28T12:01:00.000Z';
+      // seq == lastSeq is the normal case — sequenced routing dropped
+      // this as stale before the fix.
+      fake.fire('player:disconnected', <String, Object?>{
+        'matchId': matchId,
+        'playerId': guestId,
+        'graceEndsAt': grace,
+        'seq': 1,
+      });
+      await settle();
+      var s = realState();
+      expect(s.players[1].disconnected, isTrue);
+      expect(s.players[1].graceEndsAt, grace);
+      expect(s.notice?.kind, 'disconnected');
+      expect(s.notice?.playerId, guestId);
+      fake.fire('player:reconnected', <String, Object?>{
+        'matchId': matchId,
+        'playerId': guestId,
+        'seq': 1,
+      });
+      await settle();
+      s = realState();
+      expect(s.players[1].disconnected, isFalse);
+      expect(s.players[1].graceEndsAt, isNull);
+      expect(s.notice?.kind, 'reconnected');
+      // Exactly one behind: the presence seq is the next gameplay seq.
+      // It must not consume it — the real seq-2 event still applies,
+      // and no snapshot ask was raised by any presence event.
+      fake.fire('player:disconnected', <String, Object?>{
+        'matchId': matchId,
+        'playerId': guestId,
+        'graceEndsAt': grace,
+        'seq': 2,
+      });
+      await settle();
+      expect(realState().notice?.kind, 'disconnected');
+      expect(fake.stateRequests, [
+        {'matchId': matchId, 'lastSeq': 0},
+      ]);
+      fake.fire('dice:rolled', <String, Object?>{
+        'matchId': matchId,
+        'playerId': hostId,
+        'value': 3,
+        'seq': 2,
+      });
+      await settle();
+      expect(realState().lastDiceValue, 3);
+    },
+  );
 }

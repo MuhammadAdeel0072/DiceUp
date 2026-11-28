@@ -36,13 +36,13 @@ FR-70–82 (admin) — out of Phase 5 scope unless commissioned (see §2).
 | FR-48 | Invite friend to room | **Room-code sharing only (Phase 5 minimum).** Lobby copy/share: `diceup_app/lib/presentation/screens/online/online_lobby_screen.dart` (clipboard copy + `share_plus` share of `service.inviteFriend(user.id)`, which carries the room code). Friend-graph invites (FR-60–62) are Stage 3 — **not built**; `invitation:received` is not emitted anywhere in the tree (verified by grep in Stage 9) | `diceup_app/test/online/rooms_widget_test.dart` |
 | FR-49 | Server generates all dice | TS engine `backend/src/game/ludo-game.ts` + `dice-roller.ts` (cryptographically secure RNG, no modulo bias); `dice:roll { matchId, requestId }` carries **no value** — a client-supplied value is ignored | `backend/test/unit/engine.spec.ts`; `gameplay.e2e.spec.ts`; parity spec (§4) |
 | FR-50 | Server verifies turn/roll/move legality; reject with code, state unchanged | Engine validation in `ludo-game.ts`; per-match Redis lock (`match:lock:{matchId}`) in `match.service.ts`; rejections as `action:rejected { matchId, requestId?, code, message }` | `engine.spec.ts`, `backend/test/unit/match.service.spec.ts`, `gameplay.e2e.spec.ts` |
-| FR-51 | Broadcasts in order with increasing `seq` | Every server game event carries `seq` (except `action:rejected`, which echoes `requestId`); client `OrderedEventBuffer` (`diceup_app/lib/data/online/game_socket_client.dart`) applies in order, ignores stale, requests a snapshot on a gap | `diceup_app/test/online/ordered_event_buffer_test.dart`, `game_socket_client_test.dart`, `gameplay.e2e.spec.ts` |
+| FR-51 | Broadcasts in order with increasing `seq` | Every server game event carries `seq` (except `action:rejected`, which echoes `requestId`); client `OrderedEventBuffer` (`diceup_app/lib/data/online/game_socket_client.dart`) applies in order, ignores stale, requests a snapshot on a gap. **Seq invariant (remediation F1):** every written row consumes exactly one `seq`, in write order (dice, then move, then follow-up) — the turn-timeout path previously reserved a dice slot unconditionally and left a one-slot hole on move-only timeouts. Pre-fix logs may contain a hole; replay tolerates them | `diceup_app/test/online/ordered_event_buffer_test.dart`, `game_socket_client_test.dart`, `gameplay.e2e.spec.ts`; `match-timers.spec.ts`, `match-replay.spec.ts`, `recovery-timers.e2e.spec.ts` (remediation) |
 | FR-52 | Turn timer 30 s; expiry auto-roll + legal move or skip | Server-side timers in `match.service.ts` (`turn_ends_at` + `turn_epoch`, migration 0004); auto-play = first legal move in engine order (SDD DA-04, proposed); each expiry counts as a missed turn | `backend/test/unit/match-timers.spec.ts`; `backend/test/integration/recovery-timers.e2e.spec.ts` |
 | FR-53 | At-most-once; dedupe / stale rejection | `requestId` UUID on every mutating client intent; `UNIQUE (match_id, request_id) WHERE request_id IS NOT NULL` on `move_events` (migration 0003); duplicate returns the original result; stale requests rejected (`STALE_STATE`) | `match.service.spec.ts`, `gameplay.e2e.spec.ts` |
-| FR-54/55/56 | Disconnect detection, grace 60 s, reconnect, forfeit | Presence `presence:user:{userId}` TTL 30 s, refreshed on heartbeat (`match.service.ts`); disconnect → `player:disconnected { graceEndsAt }`, 60 s grace; reconnect (same account, any socket) → full `match:state`; grace expiry / 3 missed turns / voluntary leave → forfeit per BR-15 (`player:forfeited`, tokens removed, recorded as loss) | `recovery-timers.e2e.spec.ts`; `backend/test/unit/match-timers.spec.ts` |
+| FR-54/55/56 | Disconnect detection, grace 60 s, reconnect, forfeit | Presence `presence:user:{userId}` TTL 30 s, refreshed on heartbeat (`match.service.ts`); disconnect → `player:disconnected { graceEndsAt }`, 60 s grace; reconnect (same account, any socket) → full `match:state`; grace expiry / 3 missed turns / voluntary leave → forfeit per BR-15 (`player:forfeited`, tokens removed, recorded as loss). **Remediation F3:** a forfeited player's sockets are evicted from the room immediately after the `player:forfeited` emit, every later broadcast is filtered to still-active players, `state:request` is read-only and never re-subscribes a socket, and match completion closes the room row and evicts the whole room. A forfeited player hears `player:forfeited` once and the terminal `match:ended` only when the match ends as a direct result of their forfeit | `recovery-timers.e2e.spec.ts`; `backend/test/unit/match-timers.spec.ts`; `room-broadcaster.spec.ts`, `rooms-socket.e2e.spec.ts`, `redis-down-gameplay.e2e.spec.ts` (remediation) |
 | FR-57 | Single authoritative state; resend on request | `state:request { matchId, lastSeq }` → `match:state { matchId, snapshot, seq }` (full snapshot, replaces the client mirror wholesale); state checkpointed to PostgreSQL after every accepted transition (the `move_events` row *is* the checkpoint; replay via `backend/src/match/match-replay.ts`) | `backend/test/unit/match-replay.spec.ts`; `gameplay.e2e.spec.ts`, `recovery-timers.e2e.spec.ts` |
 | FR-58 | Atomic persist of result + participants + ruleset + move log | One transaction in `match.service.ts` (`dataSource.transaction`, match end persists result + participants + ruleset version + ordered move log); no edit path exists for a result (BR-17, NFR-31) | `match.service.spec.ts`, `gameplay.e2e.spec.ts` |
-| FR-59 | Leave before start; host transfer / close if empty | `room:leave` + `POST /v1/rooms/:id/leave`; host transfer to longest-present member; room closes when empty; 10-min empty-room sweeper (`backend/src/rooms/rooms-cleanup.service.ts`) | `rooms.e2e.spec.ts`, `rooms-socket.e2e.spec.ts` |
+| FR-59 | Leave before start; host transfer / close if empty | `room:leave` + `POST /v1/rooms/:id/leave`; host transfer to longest-present member; room closes when empty; 10-min empty-room sweeper (`backend/src/rooms/rooms-cleanup.service.ts`). REST leave of a playing room is 409 `INVALID_STATE` (the socket `room:leave` is the forfeit trigger). **Remediation F4:** `startMatch` re-checks member verification + status, and unverified users are ineligible for matchmaking grouping (poison-seat defence) | `rooms.e2e.spec.ts`, `rooms-socket.e2e.spec.ts`; `rooms.service.spec.ts`, `matchmaking.service.spec.ts`, `authz-matrix.e2e.spec.ts`, `email-verification-guard.e2e.spec.ts` (remediation) |
 
 ### FR-60–FR-69, FR-70–FR-82 — explicitly not built (Stage 3)
 
@@ -80,15 +80,22 @@ Live DB at Stage 8: `diceup_test_stage5_live_f8dcc36b443c`, 4 migrations applied
 Base `/v1`, envelope `{ success, data | error{code, message, details, correlationId} }`,
 `X-Request-Id` on every response. All Phase 5 routes require an authenticated,
 email-verified player (global `JwtAuthGuard` + `AccountStatusGuard` +
-`EmailVerifiedGuard` + `@Roles('player')`) unless noted; all authenticated
+global `EmailVerifiedGuard` + `@Roles('player')`) unless noted; all authenticated
 REST is additionally rate-limited at 100/min per user.
+
+> **Correction (Phase 5 remediation, F4):** this section previously
+> claimed the guard was global when it was in fact controller-level on
+> `UsersController` only — every Phase 5 route was unguarded. The
+> remediation registered `EmailVerifiedGuard` as a global `APP_GUARD`
+> (after `AccountStatusGuard`, before `RolesGuard`), so the claim above
+> is true now. See §11.
 
 | Method + endpoint | Purpose | Implementation |
 |---|---|---|
 | `POST /v1/rooms` | Create room (FR-43). Body `{ maxPlayers: 2–4 }`. 201 + room + 6-char code | `rooms.controller.ts`, `rooms.service.ts` |
 | `POST /v1/rooms/join` | Join by code (FR-44). Body `{ code }` (case-insensitive). Errors `ROOM_NOT_FOUND` / `ROOM_FULL` / `ROOM_STARTED` / `ALREADY_IN_ROOM` | `rooms.controller.ts` |
 | `GET /v1/rooms/:id` | Room detail (members + readiness) | `rooms.controller.ts` |
-| `POST /v1/rooms/:id/leave` | Leave before start (FR-59); host transfer / close-if-empty | `rooms.controller.ts` |
+| `POST /v1/rooms/:id/leave` | Leave before start (FR-59); host transfer / close-if-empty. Leaving a room whose match is in progress is rejected with 409 `INVALID_STATE` (the forfeit path is the socket `room:leave`, not this endpoint — corrected in the remediation, §11) | `rooms.controller.ts` |
 | `POST /v1/matchmaking/join` | Enter the queue (FR-45). Errors `ALREADY_IN_MATCHMAKING` / `ALREADY_IN_ROOM` / `ALREADY_IN_MATCH` | `matchmaking.controller.ts` |
 | `POST /v1/matchmaking/leave` | Leave the queue. Error `NOT_IN_MATCHMAKING` | `matchmaking.controller.ts` |
 | `GET /v1/matchmaking/status` | Queue status `{ status, queueSize, groupSize: 4 }` | `matchmaking.controller.ts` |
@@ -224,3 +231,239 @@ the diff is the new Phase 5 TypeScript file `backend/src/game/ruleset-config.ts`
 which is not an M4.1 file. No M4.1 overlap was introduced by Stage 9 either
 (this doc is `docs/PHASE-5-TRACEABILITY.md`, a different file from
 `docs/TRACEABILITY.md`).
+
+## 11. Phase 5 remediation (PR #3 review findings F1, F3, F4)
+
+Commissioned 2026-11-28 after the PR #3 final review (FAIL). Covers
+all four findings (F1/F3/F4 backend, F2 Flutter). No
+protocol/architecture change in `docs/PHASE-5-PLAN.md` was required —
+the fixes are corrections inside the documented contract, and this
+section records them instead.
+
+### F1 — Turn-timeout `seq` hole (FR-51)
+
+- **Root cause.** `match.service.ts` `processTurnTimeout()` reserved a
+  dice slot unconditionally (`if (moved) seq += 1`): in the move-only
+  case (already rolled, awaiting a move) `token_moved` landed at L+2
+  and L+1 was never written, in both the persisted `move_events` log
+  and the broadcasts. The hole was exactly one slot and did not
+  compound; replay tolerates holes.
+- **Correction.** A single incrementing cursor: each written row
+  consumes exactly one `seq`, in write order (dice, then move, then
+  follow-up). Timers, epoch/deadline mechanics, missed-turn counting,
+  forfeit ordering, and broadcast order are unchanged; no migration
+  renumbers already-holed logs.
+- **Deviation from the brief.** The brief's move-only-timeout-passing-
+  the-turn example (`[1,2,3,4]` with `turn_changed` at 4) is
+  unreachable: a single roll of 6 always grants an extra turn, so the
+  passing-turn case needs a longer prefix. The test uses `[1..6]`
+  (roll 6, move, roll 2, timeout move + `turn_changed`).
+- **Regression tests.** `backend/test/unit/match-timers.spec.ts`
+  (28/28 — move-only timeout `[1,2,3]`, passing-turn `[1..6]`,
+  match-ending timeout, duplicate concurrent firings, race with a
+  manual move, mixed manual+timeout play `1..10`, recovery after a
+  fault-injected transaction error; `seqNos` assertions added to the
+  two roll-only timeout tests), `match-replay.spec.ts` (9/9 —
+  a hand-built holed log 1,2,4 replays to the live state),
+  `recovery-timers.e2e.spec.ts` (move-only timeout socket test:
+  the guest receives `token:moved` at exactly `lastSeq+1`, play
+  continues with contiguous seqs).
+
+### F2 — Event-buffer gap recovery (FR-51/54/57)
+
+- **Root cause.** `OrderedEventBuffer.lastSeq` was written in exactly
+  one place — the in-order branch of `apply()` — and never fed from a
+  snapshot: the `match:state` handler only forwarded the snapshot to
+  the stream, `onGap` only emitted `state:request`, and reconnect
+  re-requested without feeding the answer back. After one gap every
+  later sequenced event was dropped; the board stayed roughly current
+  via snapshots, but `isBusy` stuck after the player's own roll/move
+  because the answering event was dropped, so the player could not
+  roll or move until restart. Second, independent break:
+  `player:disconnected` / `player:reconnected` were registered as
+  sequenced events, but the server broadcasts them with the current
+  max `seq` and no new row — silently dropped as stale in the normal
+  case, and able to advance `lastSeq` past a missed gameplay event
+  when the client was one behind.
+- **Correction.** Client-side only, no protocol change (`match:state`
+  already carries `seq`): the snapshot handler resyncs the buffer
+  monotonically from the snapshot `seq` (never rewinds); a
+  `resyncPending` flag suppresses the `state:request` storm (one
+  emit per gap, bounded 2 s retries, max 5); `STALE_STATE` resets
+  the buffer to `lastSeq: 0` and re-requests; presence events are
+  de-sequenced (plain `socket.on`, like `match:ended`) while
+  `player:forfeited` stays sequenced; buffers are cleared on manual
+  disconnect and on `match:ended`, never on transient disconnect.
+  No server change (`requestState` always serves a full snapshot
+  from the append-only log; no pruning exists).
+- **Regression tests.** `diceup_app/test/online/ordered_event_buffer_test.dart`
+  (7/7 — resync monotonic/never-rewinds, next seq applies after
+  resync, older seqs ignored as duplicates, one `onGap` per gap),
+  `game_socket_client_test.dart` (22/22 — gap→snapshot→later events
+  flow, first snapshot seeds the buffer, reconnect with missed
+  events recovers, out-of-order dropped not held, duplicates after
+  resync not double-applied, presence not sequenced, `STALE_STATE`
+  reset + re-request, `match:ended` lands while wedged, manual
+  disconnect clears the buffer),
+  `online_game_controller_test.dart` (15/15 — gap + snapshot, then
+  an own roll clears `isBusy` and `canRoll` is true again, driven
+  through the real `GameSocketClient`; presence notice fires for a
+  current client). Full Flutter gate: 859/859 (845 baseline + 14
+  new). No live-socket gap test: the service harness exposes no
+  disconnect, so a deterministic packet drop is not practical;
+  FakeSocket coverage is the deterministic equivalent.
+
+### F3 — Stale Socket.IO room membership (FR-54/55/56)
+
+- **Root cause.** Socket.IO room membership (`room:{roomId}`) was
+  populated only by `client.join()` and never reconciled with
+  PostgreSQL. No eviction API existed; `emitToRoom` was unfiltered
+  in both Redis states; `emitGameEvent` ignored `memberUserIds` on
+  the Redis-up path (its docstring claiming filtering was false for
+  the normal path); callers passed all seats as members, so even the
+  Redis-down filter delivered to forfeited players; `leaveRoom()`
+  deleted the row but evicted nothing; forfeit evicted nothing on
+  any path; match completion never closed the room row and never
+  evicted anyone; and `getMatchRoom` checked only `requireSeat`, so
+  a forfeited player who reconnected and sent any game intent
+  re-joined via `ensureInMatchRoom` before the active-player check.
+- **Correction.** `RoomBroadcaster` gained `evictUserFromRoom` /
+  `evictRoom` (adapter-wide via `fetchSockets()`, `socket.leave()`
+  only — never `disconnect()`, never touches `user:{userId}` or
+  other rooms; best-effort, never throws; skips users who are
+  members again at eviction time) and filtered fan-out everywhere:
+  `emitGameEvent`'s Redis-up path now filters adapter-wide like the
+  Redis-down path, `emitRoomUpdated` / `emitMatchStarted` route
+  through the filtered path with the current member list, and all
+  game emits use `activeMemberIds` (seats with no result) or
+  `forfeitNotifyIds` (forfeiter + still-active players). Eviction
+  call sites (all after the DB commit): `leaveRoom`, the gateway's
+  `handleRoomLeave` (both branches), `forfeitPlayerLocked`
+  (immediately after the `player:forfeited` emit), match completion
+  (after `match:ended`, plus `RoomsService.closeRoom` closing the
+  room row), and `sweepEmptyRooms`. `getMatchRoom` now requires an
+  active player before joining; only `dice:roll` / `token:move`
+  subscribe a socket — `state:request` is read-only. Product rule:
+  a forfeited player receives `player:forfeited` once, and the
+  terminal `match:ended` only when the match ends as a direct
+  result of their forfeit; no other post-forfeit events.
+- **Dead-Redis follow-up found by the parity tests.**
+  `fetchSockets()` on a dead adapter never settles: it first runs
+  `serverCount()` (NUMSUB on the adapter's pub client, which queues
+  forever — `maxRetriesPerRequest: null`, Stage 4 H-01), and the
+  adapter's 5 s request timeout only guards the response wait, not
+  the count. `fetchRoomSockets` now races the adapter call against
+  a 5 s timeout and falls back to filtered local delivery /
+  eviction; eviction also falls back to the local sockets when the
+  adapter is unreachable. Without this, a REST leave on a degraded
+  node never responded (the eviction is awaited) and room
+  broadcasts never delivered there.
+- **Deviations from the brief.** (1) The brief said an ex-member's
+  `room:join` is rejected with `NOT_ROOM_MEMBER` — `room:join` is a
+  join, not a resubscribe, and legitimately re-adds an ex-member to
+  an open room. The rejection applies to `room:ready` /
+  `room:leave` attempts, which is what the test asserts; the test
+  also pins the complement (rejoining via `room:join` works and the
+  member hears updates again). (2) The brief's restart test relied
+  on `state:request` re-subscribing the guest's fresh socket; the
+  test now observes the post-restart roll through a fresh snapshot
+  instead of a broadcast, per the read-only `state:request` rule.
+- **Regression tests.** `backend/test/unit/room-broadcaster.spec.ts`
+  (12/12 — filtered Redis-up/down delivery, fetch-failure and
+  never-settling-fetch fallbacks, per-user eviction, room eviction,
+  member-only lobby broadcasts), `rooms-socket.e2e.spec.ts` (10/10
+  — REST leave then start, two-socket leave, ex-member actions
+  rejected + rejoin), `recovery-timers.e2e.spec.ts` (grace-expiry
+  forfeit goes quiet, missed-turns forfeit goes quiet, voluntary
+  leave quiet on both sockets, forfeited reconnect does not
+  re-subscribe, transient-disconnect recovery guard),
+  `gameplay.e2e.spec.ts` (match completion closes the room row, no
+  further room events, fresh socket still reads the final state),
+  `redis-down-gameplay.e2e.spec.ts` (6/6 — REST-leave and
+  forfeit-quiet parity with Redis stopped).
+
+### F4 — Missing email-verification guard on REST (NFR-17)
+
+- **Root cause.** `EmailVerifiedGuard` existed and was correct but
+  was wired to exactly one controller (`users.controller.ts`); the
+  global `APP_GUARD`s were only `JwtAuthGuard`,
+  `AccountStatusGuard`, `RolesGuard`, `RateLimitGuard`; the three
+  Phase 5 controllers carried no guard at all; and no service-layer
+  backstop existed (`startMatch` never checked member verification
+  or status; `isUserActive` checked only `status === 'active'`).
+  **Correction to the review:** the review's terminal scenario
+  (unverified seated → refused at handshake → forfeited after 3
+  missed turns) is not reachable — readiness is socket-only, the
+  socket refuses unverified users, `startMatch` requires every
+  member ready, and verification is one-way. The real live impact
+  was a **poison seat**: an unverified member made the room
+  unstartable (409 "Every player must be ready" forever) and an
+  unverified matchmaking joiner formed a dead group of 4.
+- **Correction.** Global guard + single exemption (deny-by-default,
+  matching the `AccountStatusGuard` precedent): new
+  `@SkipEmailVerified()` decorator; the guard reads the metadata
+  (checked before the principal check) and keeps its exact 403
+  `EMAIL_NOT_VERIFIED` throw and its no-principal pass-through;
+  registered as an `APP_GUARD` after `AccountStatusGuard` and
+  before `RolesGuard`/`RateLimitGuard`; `@SkipEmailVerified()` on
+  `logout()` only; the redundant per-controller guard removed from
+  `users.controller.ts`. Defence-in-depth: `startMatch()` rejects
+  the start (409 `INVALID_STATE`, naming the ineligible member) if
+  any member is unverified or not `active`, creating no
+  `Match`/`MatchPlayer` rows; `isUserActive` became
+  `isUserEligible` (also requires `emailVerifiedAt !== null`), so
+  matchmaking treats unverified users as ineligible and re-queues
+  the rest. No socket changes (`WsJwtGuard` already enforces); the
+  `email_verified` JWT claim is untouched (informational only —
+  `JwtStrategy` re-derives `emailVerified` from a fresh DB load
+  every request).
+- **Regression tests.** `backend/test/unit/guards.spec.ts` (14/14 —
+  skip-metadata allow + still-denies without it),
+  `authz-matrix.e2e.spec.ts` (3/3 — all 11 Phase 5 routes × all 8
+  states; unverified → 403 on all 11, logout unverified stays 200,
+  suspended → 403), `backend/test/unit/rooms.service.spec.ts` +
+  `matchmaking.service.spec.ts` (22/22 — start refuses unverified /
+  suspended members, poison group dissolves with the verified
+  players re-queued, `closeRoom` idempotence),
+  `email-verification-guard.e2e.spec.ts` (4/4 — unverified refusals
+  with no side effects, poison group at the REST edge, stale-claim /
+  hand-minted-claim / smuggled-field bypass attempts all 403,
+  exemption contract incl. verify-then-use with the same
+  pre-verification token).
+
+### Verification (remediation run)
+
+Per-spec results above are the measured numbers from the
+remediation run (unit specs via `npx jest --config
+test/jest-unit.json <spec> --runInBand`; e2e specs via `npx jest
+--config test/jest-e2e.json <spec> --runInBand`). Full-suite
+verification, all exit 0: `npm test` — 34 suites, 350 tests;
+`npm run test:e2e` — 16 suites, 177 tests (the first full run
+failed only `authz-matrix.e2e.spec.ts` 3/3 on the shared 10/hour
+register/verify-email budget; the spec now clears the budget in
+`beforeAll` and the re-run passed 177/177); `format:check`,
+`lint`, `typecheck`, `build` — all exit 0; `git diff --check`
+clean.
+
+Coordinator independent re-runs (2026-11-28, after a VM reboot
+killed the first e2e attempt with SIGTERM and no result; services
+restarted, `dist` rebuilt, run repeated to a log file) confirmed
+every number: `npm test` 34 suites / 350 tests; `npm run test:e2e`
+16 suites / 177 tests in 596 s (jest did not exit after the run —
+known teardown leak, also seen in unit runs; the lingering process
+was killed manually, result unaffected); `format:check`, `lint`,
+`typecheck`, `build` all exit 0; TS parity spec 42/42; Dart vector
+suite 41/41; Flutter gate (`sh tool/check.sh`, after the live-test
+reset) 859/859 with format, analyze, boundaries, and strings all
+passed.
+
+### Known data conditions after the remediation
+
+- Pre-fix `move_events` logs may contain a one-slot `seq` hole
+  from a move-only turn timeout (F1). Replay tolerates holes; no
+  migration renumbers them.
+- After a forfeit-ended match, the engine snapshot phase stays
+  `awaitingRoll` (`applyForfeitToState` never marks the engine
+  finished) — the match being over is the match `status`
+  (`completed`) and the `match:ended` event, not the snapshot
+  phase. Only a win sets the snapshot phase to `finished`.

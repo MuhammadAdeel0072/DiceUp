@@ -18,9 +18,19 @@ import '../../domain/online/connection_state.dart';
 ///   (FR-53 idempotency); the server echoes it in `pong` / dedupes on it.
 /// * Server events that carry an increasing `seq` are applied through
 ///   [OrderedEventBuffer] (FR-51): in order, stale ones ignored, a gap
-///   triggers a `state:request` snapshot ask. Room events carry no
-///   `seq` in §12.6, so they apply immediately; the ordering machinery
-///   is exercised fully in Stage 5 when gameplay events land.
+///   triggers a `state:request` snapshot ask. The snapshot's `seq`
+///   resyncs the buffer ([OrderedEventBuffer.resync]) — the buffer
+///   never heals from a gap on its own, because the missed event is
+///   never re-sent; only the snapshot carries it. While a resync is
+///   pending, further gapped events are dropped silently (one
+///   `state:request` per gap), with a bounded retry if no snapshot
+///   arrives. `player:disconnected` / `player:reconnected` carry no
+///   fresh `seq` — the server broadcasts them with the current max
+///   `seq` — so they bypass the buffer and apply immediately; the
+///   snapshot's `players[]` is authoritative for presence.
+///   `player:forfeited` does carry a real `seq` (a `move_events`
+///   row) and stays sequenced; `match:ended` bypasses the buffer
+///   entirely.
 /// * Auto-reconnect with back-off (Stage 6): the socket.io manager
 ///   retries a dropped socket, starting at [reconnectDelay] and
 ///   doubling up to [reconnectDelayMax] (the manager's own back-off;
@@ -66,6 +76,15 @@ class GameSocketClient {
   /// Heartbeat cadence while connected (the server's presence TTL
   /// is 30 s, so a 10 s ping keeps a live player present).
   static const Duration defaultHeartbeatInterval = Duration(seconds: 10);
+
+  /// Delay before re-emitting `state:request` while a snapshot
+  /// resync is still pending (the first emit may have been lost).
+  static const Duration resyncRetryInterval = Duration(seconds: 2);
+
+  /// Maximum resync retries per gap. After the last retry the
+  /// suppression lifts, so the next gapped event starts a fresh
+  /// gap cycle instead of the client retrying forever.
+  static const int maxResyncRetries = 5;
 
   io.Socket? _socket;
   final _roomUpdatedController = StreamController<RoomView>.broadcast();
@@ -124,7 +143,9 @@ class GameSocketClient {
   /// Full `match:state` snapshots (FR-57): the authoritative state,
   /// replacing the client mirror wholesale. Not sequenced — the
   /// controller applies it only when its `seq` is not behind the
-  /// snapshot it already holds.
+  /// snapshot it already holds — but receipt resyncs the
+  /// [OrderedEventBuffer] from the snapshot's `seq` (F2), so the
+  /// next event after the snapshot applies instead of gapping.
   Stream<Map<String, Object?>> get onMatchState => _matchStateController.stream;
 
   /// `action:rejected` payloads (state unchanged): the rejected
@@ -154,6 +175,13 @@ class GameSocketClient {
 
   /// Per-match sequence buffers (FR-51), one per match id.
   final Map<String, OrderedEventBuffer> _buffers = {};
+
+  /// One-shot timers re-emitting `state:request` while a snapshot
+  /// resync is pending, one per match id (see [_scheduleResyncRetry]).
+  final Map<String, Timer> _resyncRetryTimers = {};
+
+  /// Resync retries already spent for the current gap, per match id.
+  final Map<String, int> _resyncRetryAttempts = {};
 
   /// Token used for the last (re)connect attempt (authFn fallback
   /// when the provider returns null — e.g. signed out mid-match).
@@ -254,6 +282,7 @@ class GameSocketClient {
     socket.onDisconnect((_) {
       if (generation != _generation) return;
       _stopHeartbeat();
+      _cancelAllResyncRetries();
       _disconnectedController.add(null);
       if (!_manualDisconnect) {
         _setState(GameSocketConnectionState.reconnecting);
@@ -272,30 +301,78 @@ class GameSocketClient {
     });
     socket.on('match:ended', (data) {
       if (data is Map<String, Object?>) {
-        // The match is over: no more re-subscription for it.
+        // The match is over: no more re-subscription for it, and a
+        // re-entered match must not inherit this match's buffer.
         _activeMatchId = null;
+        final matchId = data['matchId'];
+        if (matchId is String) {
+          _buffers.remove(matchId);
+          _cancelResyncRetry(matchId);
+        }
         _matchEndedController.add(data);
       }
     });
     socket.on('match:state', (data) {
-      if (data is Map<String, Object?>) _matchStateController.add(data);
+      if (data is Map<String, Object?>) {
+        // The snapshot is authoritative: resync the buffer from its
+        // `seq` so the next event after the snapshot applies instead
+        // of gapping forever. Monotonic only — a stale (out-of-order)
+        // reply can never rewind the buffer. Seeding the buffer here
+        // also covers the first snapshot arriving before any
+        // sequenced event (otherwise its `seq` would look like a gap
+        // to a fresh buffer).
+        final matchId = data['matchId'];
+        final seq = data['seq'];
+        if (matchId is String && seq is num) {
+          _bufferFor(matchId).resync(seq.toInt());
+          _cancelResyncRetry(matchId);
+        }
+        _matchStateController.add(data);
+      }
     });
     socket.on('action:rejected', (data) {
-      if (data is Map<String, Object?>) _actionRejectedController.add(data);
+      if (data is Map<String, Object?>) {
+        // STALE_STATE: our `lastSeq` is ahead of the server (the
+        // `state:request` that drew this rejection asked for a
+        // snapshot behind our own buffer). Reset the buffer and
+        // re-request from 0, which requestState can never reject —
+        // otherwise the buffer stays wedged. The rejection still
+        // flows to the controller's existing errorCode path below.
+        if (data['code'] == 'STALE_STATE') {
+          final matchId = data['matchId'];
+          if (matchId is String) {
+            _buffers[matchId]?.reset();
+            _cancelResyncRetry(matchId);
+            _socket?.emit('state:request', <String, Object?>{
+              'matchId': matchId,
+              'lastSeq': 0,
+            });
+          }
+        }
+        _actionRejectedController.add(data);
+      }
     });
     _registerSequenced(socket, 'dice:rolled', _diceRolledController);
     _registerSequenced(socket, 'token:moved', _tokenMovedController);
     _registerSequenced(socket, 'turn:changed', _turnChangedController);
-    _registerSequenced(
-      socket,
-      'player:disconnected',
-      _playerDisconnectedController,
-    );
-    _registerSequenced(
-      socket,
-      'player:reconnected',
-      _playerReconnectedController,
-    );
+    // Presence is NOT sequenced: the server broadcasts
+    // `player:disconnected` / `player:reconnected` with the current
+    // max `seq`, not a fresh one, so routing them through the buffer
+    // would drop them as stale (seq == lastSeq, the normal case) or
+    // advance lastSeq past a gameplay event the client never saw
+    // (exactly one behind). They are idempotent presence flags; the
+    // snapshot's `players[]` is authoritative. `player:forfeited`
+    // DOES carry a real seq and stays sequenced below.
+    socket.on('player:disconnected', (data) {
+      if (data is Map<String, Object?>) {
+        _playerDisconnectedController.add(data);
+      }
+    });
+    socket.on('player:reconnected', (data) {
+      if (data is Map<String, Object?>) {
+        _playerReconnectedController.add(data);
+      }
+    });
     _registerSequenced(socket, 'player:forfeited', _playerForfeitedController);
     socket.on('matchmaking:matched', (data) {
       if (data is Map<String, Object?>) {
@@ -347,6 +424,12 @@ class GameSocketClient {
         'matchId': matchId,
         'lastSeq': lastSeq,
       });
+      // A gap was already pending before the drop: the reconnect
+      // emit can be lost just like the first one, so keep the
+      // bounded retry armed until the snapshot resyncs the buffer.
+      if (_buffers[matchId]?.resyncPending == true) {
+        _scheduleResyncRetry(matchId);
+      }
     }
   }
 
@@ -362,6 +445,74 @@ class GameSocketClient {
   void _stopHeartbeat() {
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
+  }
+
+  /// The buffer for [matchId], creating it on first use. Its gap
+  /// callback emits one `state:request` per gap (the buffer
+  /// suppresses repeats while a resync is pending) and arms the
+  /// bounded retry in case that emit is lost.
+  OrderedEventBuffer _bufferFor(String matchId) => _buffers.putIfAbsent(
+    matchId,
+    () => OrderedEventBuffer(
+      onGap: (lastSeq) {
+        _socket?.emit('state:request', <String, Object?>{
+          'matchId': matchId,
+          'lastSeq': lastSeq,
+        });
+        _scheduleResyncRetry(matchId);
+      },
+    ),
+  );
+
+  /// Arm (or re-arm) the bounded resync retry for [matchId]: if no
+  /// snapshot has resynced the buffer after [resyncRetryInterval],
+  /// re-emit `state:request` with the still-stale `lastSeq`.
+  void _scheduleResyncRetry(String matchId) {
+    _cancelResyncRetry(matchId);
+    _resyncRetryAttempts[matchId] = 0;
+    _resyncRetryTimers[matchId] = Timer(
+      resyncRetryInterval,
+      () => _onResyncRetry(matchId),
+    );
+  }
+
+  void _onResyncRetry(String matchId) {
+    final buffer = _buffers[matchId];
+    if (buffer == null || !buffer.resyncPending) {
+      _cancelResyncRetry(matchId);
+      return;
+    }
+    final attempts = (_resyncRetryAttempts[matchId] ?? 0) + 1;
+    if (attempts > maxResyncRetries) {
+      // Stop retrying: lift the suppression so the next gapped event
+      // starts a fresh gap cycle (one more `state:request` + retries)
+      // instead of the client emitting forever with no snapshot.
+      buffer.clearResyncPending();
+      _cancelResyncRetry(matchId);
+      return;
+    }
+    _resyncRetryAttempts[matchId] = attempts;
+    _socket?.emit('state:request', <String, Object?>{
+      'matchId': matchId,
+      'lastSeq': buffer.lastSeq,
+    });
+    _resyncRetryTimers[matchId] = Timer(
+      resyncRetryInterval,
+      () => _onResyncRetry(matchId),
+    );
+  }
+
+  void _cancelResyncRetry(String matchId) {
+    _resyncRetryTimers.remove(matchId)?.cancel();
+    _resyncRetryAttempts.remove(matchId);
+  }
+
+  void _cancelAllResyncRetries() {
+    for (final timer in _resyncRetryTimers.values) {
+      timer.cancel();
+    }
+    _resyncRetryTimers.clear();
+    _resyncRetryAttempts.clear();
   }
 
   /// Register a handler for a future sequenced server event (FR-51):
@@ -393,15 +544,7 @@ class GameSocketClient {
       final matchId = data['matchId'];
       final seq = data['seq'];
       if (matchId is! String || seq is! num) return;
-      final buffer = _buffers.putIfAbsent(
-        matchId,
-        () => OrderedEventBuffer(
-          onGap: (lastSeq) => _socket?.emit('state:request', <String, Object?>{
-            'matchId': matchId,
-            'lastSeq': lastSeq,
-          }),
-        ),
-      );
+      final buffer = _bufferFor(matchId);
       buffer.apply(seq.toInt(), () {
         target?.add(data);
         handler?.call(data);
@@ -497,10 +640,15 @@ class GameSocketClient {
   }
 
   /// Manual disconnect: stops the manager retry loop, the
-  /// heartbeat, and any re-subscription state.
+  /// heartbeat, and any re-subscription state — and drops the
+  /// sequence buffers, so a later re-entry cannot inherit a wedged
+  /// buffer. (A transient drop does NOT clear them: the reconnect
+  /// snapshot is the heal.)
   Future<void> disconnect() async {
     _manualDisconnect = true;
     _stopHeartbeat();
+    _cancelAllResyncRetries();
+    _buffers.clear();
     _activeRoomCode = null;
     _activeMatchId = null;
     _generation++;
@@ -517,6 +665,7 @@ class GameSocketClient {
   /// Release the streams. The socket is disposed by [disconnect].
   void dispose() {
     _stopHeartbeat();
+    _cancelAllResyncRetries();
     _roomUpdatedController.close();
     _matchStartedController.close();
     _matchmakingMatchedController.close();
@@ -587,25 +736,69 @@ class GameSocketClient {
 /// event whose `seq` is not exactly last+1, requesting a snapshot on
 /// a gap. One buffer per match; `lastSeq` starts at 0 (the
 /// `match_started` event is seq 1).
+///
+/// A gap never heals on its own — the missed event is never re-sent —
+/// so the snapshot is the only heal: [resync] advances [lastSeq] to
+/// the snapshot's `seq` (monotonic only, never rewinds, so a stale
+/// out-of-order reply is harmless) and lifts the resync suppression.
+/// While [resyncPending] is true, further gapped events are dropped
+/// silently and [onGap] is NOT called again: one `state:request` per
+/// gap, not one per dropped event.
 class OrderedEventBuffer {
   OrderedEventBuffer({required this.onGap});
 
-  /// Called with the last applied seq when a gap is detected.
+  /// Called with the last applied seq when a gap is detected — only
+  /// on the false→true transition of [resyncPending].
   final void Function(int lastSeq) onGap;
 
   int lastSeq = 0;
 
+  /// True from the first gapped event until a snapshot resyncs the
+  /// buffer (or the retry budget runs out — see the client).
+  bool resyncPending = false;
+
   /// Apply [handle] when [seq] is exactly next; ignore stale or
-  /// duplicate seqs; on a gap, call [onGap] and do NOT apply.
+  /// duplicate seqs; on a gap, call [onGap] (once per gap) and do
+  /// NOT apply.
   void apply(int seq, void Function() handle) {
     if (seq == lastSeq + 1) {
       lastSeq = seq;
+      resyncPending = false;
       handle();
     } else if (seq <= lastSeq) {
       // Stale / duplicate delivery — ignore, state already has it.
       return;
     } else {
-      onGap(lastSeq);
+      if (!resyncPending) {
+        resyncPending = true;
+        onGap(lastSeq);
+      }
     }
+  }
+
+  /// Advance [lastSeq] to the snapshot's [seq] when it is ahead, and
+  /// lift the resync suppression. A snapshot at or behind [lastSeq]
+  /// changes nothing — the snapshot is stale, the buffer already
+  /// holds newer state — but still lifts the suppression, since the
+  /// snapshot proves the server answered the request.
+  void resync(int seq) {
+    if (seq > lastSeq) lastSeq = seq;
+    resyncPending = false;
+  }
+
+  /// Forget all sequence state (STALE_STATE recovery): the next
+  /// `state:request` goes out with `lastSeq: 0`, which the server
+  /// can never reject, and the snapshot that answers it resyncs the
+  /// buffer from scratch.
+  void reset() {
+    lastSeq = 0;
+    resyncPending = false;
+  }
+
+  /// Lift the resync suppression without moving [lastSeq] (the
+  /// retry budget ran out): the next gapped event starts a fresh
+  /// gap cycle instead of the client retrying forever.
+  void clearResyncPending() {
+    resyncPending = false;
   }
 }

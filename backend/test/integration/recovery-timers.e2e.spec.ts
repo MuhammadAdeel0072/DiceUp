@@ -243,6 +243,59 @@ describe('recovery + timers socket (real PostgreSQL + real Redis)', () => {
     };
   }
 
+  /** Three players, one room, match started (for forfeit-quiet tests). */
+  async function startMatch3(): Promise<{
+    matchId: string;
+    roomId: string;
+    host: { accessToken: string; userId: string; username: string };
+    guest: { accessToken: string; userId: string; username: string };
+    third: { accessToken: string; userId: string; username: string };
+    hostSocket: ClientSocket;
+    guestSocket: ClientSocket;
+    thirdSocket: ClientSocket;
+  }> {
+    const host = await verifiedAccessToken();
+    const guest = await verifiedAccessToken();
+    const third = await verifiedAccessToken();
+    const room = await createRoom(host.accessToken, 3);
+    const hostConn = await connect(host.accessToken);
+    const guestConn = await connect(guest.accessToken);
+    const thirdConn = await connect(third.accessToken);
+    await joinRoom(hostConn.client, room.code);
+    await joinRoom(guestConn.client, room.code);
+    await joinRoom(thirdConn.client, room.code);
+    await setReady(guestConn.client, hostConn.client, room.id, true);
+    await setReady(thirdConn.client, hostConn.client, room.id, true);
+    await setReady(hostConn.client, guestConn.client, room.id, true);
+    const hostStarted = once<{
+      matchId: string;
+      roomId: string;
+      seats: Array<{ userId: string; seat: number; colour: string }>;
+    }>(hostConn.client, 'match:started');
+    const guestStarted = once<{ matchId: string }>(
+      guestConn.client,
+      'match:started',
+    );
+    const thirdStarted = once<{ matchId: string }>(
+      thirdConn.client,
+      'match:started',
+    );
+    hostConn.client.emit('match:start', { roomId: room.id });
+    const started = await hostStarted;
+    await guestStarted;
+    await thirdStarted;
+    return {
+      matchId: started.matchId,
+      roomId: room.id,
+      host,
+      guest,
+      third,
+      hostSocket: hostConn.client,
+      guestSocket: guestConn.client,
+      thirdSocket: thirdConn.client,
+    };
+  }
+
   /** Short Stage 6 timings for this spec (still config-driven). */
   async function setShortConfig(
     turn = 2,
@@ -476,6 +529,184 @@ describe('recovery + timers socket (real PostgreSQL + real Redis)', () => {
     void guest;
   });
 
+  it('F3: grace-expiry forfeit goes quiet after its one player:forfeited', async () => {
+    // Long turn (5 s), short grace (3 s): the grace fires first,
+    // so the forfeit lands while it is still the host's turn.
+    await setShortConfig(5, 3, 3);
+    const { matchId, host, guest, hostSocket, guestSocket, thirdSocket } =
+      await startMatch3();
+    roller.reseed([2]);
+    const guestSeesDisconnect = once<{ playerId: string }>(
+      guestSocket,
+      'player:disconnected',
+    );
+    hostSocket.disconnect();
+    expect((await guestSeesDisconnect).playerId).toBe(host.userId);
+    const forfeited = once<{ matchId: string; playerId: string }>(
+      guestSocket,
+      'player:forfeited',
+    );
+    expect((await forfeited).playerId).toBe(host.userId);
+    // The host reconnects on a fresh socket AFTER the forfeit.
+    const fresh = await connect(host.accessToken);
+    const rejected = once<{ code: string }>(fresh.client, 'action:rejected');
+    fresh.client.emit('dice:roll', { matchId, requestId: randomUUID() });
+    expect((await rejected).code).toBe('INVALID_STATE');
+    // The guest's turn now: the guest rolls, the third hears it,
+    // the forfeited host's fresh socket hears nothing.
+    const freshQuiet = collectFor(fresh.client, 'dice:rolled', 1500);
+    const guestRolled = once<{ value: number; seq: number }>(
+      guestSocket,
+      'dice:rolled',
+    );
+    const thirdRolled = once<{ value: number; seq: number }>(
+      thirdSocket,
+      'dice:rolled',
+    );
+    guestSocket.emit('dice:roll', { matchId, requestId: randomUUID() });
+    expect((await guestRolled).value).toBe(2);
+    expect((await thirdRolled).value).toBe(2);
+    expect(await freshQuiet).toHaveLength(0);
+    // The forfeited player can still read state (read-only).
+    const state = once<{ seq: number }>(fresh.client, 'match:state');
+    fresh.client.emit('state:request', { matchId, lastSeq: 0 });
+    expect((await state).seq).toBeGreaterThan(1);
+    void guest;
+  });
+
+  it('F3: missed-turns forfeit goes quiet; the survivors keep playing', async () => {
+    // 3 s turns, all idle with rolls of 2 (never a legal move):
+    // timeouts rotate A,B,C — the host (seat 0) reaches its 3rd
+    // miss at ~21 s and forfeits; the turn passes to the guest.
+    await setShortConfig(3, 60, 3);
+    const { matchId, host, guest, hostSocket, guestSocket, thirdSocket } =
+      await startMatch3();
+    roller.reseed([2]);
+    const hostForfeits: Array<{ playerId: string }> = [];
+    hostSocket.on('player:forfeited', (data) =>
+      hostForfeits.push(data as { playerId: string }),
+    );
+    const guestSeesForfeit = once<{ playerId: string }>(
+      guestSocket,
+      'player:forfeited',
+      30000,
+    );
+    expect((await guestSeesForfeit).playerId).toBe(host.userId);
+    expect(hostForfeits.map((f) => f.playerId)).toEqual([host.userId]);
+    // The guest's turn now: the guest rolls, the third hears it,
+    // the forfeited host's (still live) socket hears nothing — and
+    // no second forfeit event arrives for the host either.
+    const hostQuiet = collectFor(hostSocket, 'dice:rolled', 1500);
+    const hostForfeitQuiet = collectFor(hostSocket, 'player:forfeited', 1500);
+    const guestRolled = once<{ value: number; seq: number }>(
+      guestSocket,
+      'dice:rolled',
+    );
+    const thirdRolled = once<{ value: number; seq: number }>(
+      thirdSocket,
+      'dice:rolled',
+    );
+    guestSocket.emit('dice:roll', { matchId, requestId: randomUUID() });
+    expect((await guestRolled).value).toBe(2);
+    expect((await thirdRolled).value).toBe(2);
+    expect(await hostQuiet).toHaveLength(0);
+    expect(await hostForfeitQuiet).toHaveLength(0);
+    expect(hostForfeits).toHaveLength(1);
+    expect((await matchStatus(matchId)).status).toBe('in_progress');
+    void guest;
+  });
+
+  it('F3: voluntary mid-match leave goes quiet on both of the leaver’s sockets', async () => {
+    const { matchId, roomId, guest, hostSocket, guestSocket, thirdSocket } =
+      await startMatch3();
+    roller.reseed([2]);
+    // The leaver opens a second socket and joins the match room
+    // with an acting intent (dice:roll subscribes the socket even
+    // though the roll itself is rejected — it is not the leaver's
+    // turn; state:request is read-only and does not subscribe).
+    const guestSecond = await connect(guest.accessToken);
+    const joinRejected = once<{ code: string }>(
+      guestSecond.client,
+      'action:rejected',
+    );
+    guestSecond.client.emit('dice:roll', { matchId, requestId: randomUUID() });
+    expect((await joinRejected).code).toBe('NOT_YOUR_TURN');
+    // The leaver leaves from the first socket: both sockets hear
+    // player:forfeited exactly once — and nothing after it.
+    const firstForfeited = once<{ playerId: string }>(
+      guestSocket,
+      'player:forfeited',
+    );
+    const secondForfeited = once<{ playerId: string }>(
+      guestSecond.client,
+      'player:forfeited',
+    );
+    guestSocket.emit('room:leave', { roomId });
+    expect((await firstForfeited).playerId).toBe(guest.userId);
+    expect((await secondForfeited).playerId).toBe(guest.userId);
+    const firstQuiet = collectFor(guestSocket, 'dice:rolled', 1500);
+    const secondQuiet = collectFor(guestSecond.client, 'dice:rolled', 1500);
+    const firstTurnQuiet = collectFor(guestSocket, 'turn:changed', 1500);
+    const secondTurnQuiet = collectFor(
+      guestSecond.client,
+      'turn:changed',
+      1500,
+    );
+    // The host's turn: the host rolls, the third hears it.
+    const hostRolled = once<{ value: number; seq: number }>(
+      hostSocket,
+      'dice:rolled',
+    );
+    const thirdRolled = once<{ value: number; seq: number }>(
+      thirdSocket,
+      'dice:rolled',
+    );
+    hostSocket.emit('dice:roll', { matchId, requestId: randomUUID() });
+    expect((await hostRolled).value).toBe(2);
+    expect((await thirdRolled).value).toBe(2);
+    expect(await firstQuiet).toHaveLength(0);
+    expect(await secondQuiet).toHaveLength(0);
+    expect(await firstTurnQuiet).toHaveLength(0);
+    expect(await secondTurnQuiet).toHaveLength(0);
+    // The survivors' match continues.
+    expect((await matchStatus(matchId)).status).toBe('in_progress');
+    void guest;
+  });
+
+  it('F3: a forfeited reconnect does not re-subscribe', async () => {
+    const { matchId, roomId, guest, hostSocket, guestSocket, thirdSocket } =
+      await startMatch3();
+    roller.reseed([2]);
+    const forfeited = once<{ playerId: string }>(
+      guestSocket,
+      'player:forfeited',
+    );
+    guestSocket.emit('room:leave', { roomId });
+    expect((await forfeited).playerId).toBe(guest.userId);
+    // Fresh socket, same account: any game intent is rejected and
+    // the socket never joins the room.
+    const fresh = await connect(guest.accessToken);
+    const rejected = once<{ code: string }>(fresh.client, 'action:rejected');
+    fresh.client.emit('dice:roll', { matchId, requestId: randomUUID() });
+    expect((await rejected).code).toBe('INVALID_STATE');
+    // The host rolls next: the survivors hear it, the fresh socket
+    // hears nothing (and no state:request was needed to learn it).
+    const freshQuiet = collectFor(fresh.client, 'dice:rolled', 1500);
+    const hostRolled = once<{ value: number; seq: number }>(
+      hostSocket,
+      'dice:rolled',
+    );
+    const thirdRolled = once<{ value: number; seq: number }>(
+      thirdSocket,
+      'dice:rolled',
+    );
+    hostSocket.emit('dice:roll', { matchId, requestId: randomUUID() });
+    expect((await hostRolled).value).toBe(2);
+    expect((await thirdRolled).value).toBe(2);
+    expect(await freshQuiet).toHaveLength(0);
+    void guest;
+  });
+
   it('timer expiry auto-rolls and auto-moves the FIRST legal move', async () => {
     const { matchId, host, guestSocket } = await startMatch();
     roller.reseed([6]);
@@ -509,6 +740,63 @@ describe('recovery + timers socket (real PostgreSQL + real Redis)', () => {
         0,
       ),
     ).toBe(1);
+  });
+
+  it('F1: move-only timeout writes the next seq (no gap) and play continues', async () => {
+    const { matchId, host, guest, hostSocket, guestSocket } =
+      await startMatch();
+    roller.reseed([6]);
+    // Host rolls 6 manually (seq 2, awaitingMove).
+    const hostRolled = once<{ value: number; seq: number }>(
+      hostSocket,
+      'dice:rolled',
+    );
+    hostSocket.emit('dice:roll', { matchId, requestId: randomUUID() });
+    expect((await hostRolled).seq).toBe(2);
+    // The 2 s turn times out: the auto-move must land at seq 3 —
+    // the very next seq, so the guest sees no gap to recover from.
+    const guestMoved = once<{ tokenId: string; seq: number }>(
+      guestSocket,
+      'token:moved',
+    );
+    const moved = await guestMoved;
+    expect(moved.tokenId).toBe('0:0');
+    expect(moved.seq).toBe(3);
+    const state = await api()
+      .get(`/v1/matches/${matchId}/state`)
+      .set(auth(host.accessToken));
+    expect(state.body.data.seq).toBe(3);
+    // Play continues from the extra turn with contiguous seqs.
+    // (The released token is on the board, so a roll of 2 IS
+    // movable — the host moves it and the turn then passes.)
+    roller.reseed([2]);
+    const guestRolled = once<{ value: number; seq: number }>(
+      guestSocket,
+      'dice:rolled',
+    );
+    hostSocket.emit('dice:roll', { matchId, requestId: randomUUID() });
+    expect((await guestRolled).seq).toBe(4);
+    const guestMoved2 = once<{ tokenId: string; seq: number }>(
+      guestSocket,
+      'token:moved',
+    );
+    const guestTurn = once<{ playerId: string; seq: number }>(
+      guestSocket,
+      'turn:changed',
+    );
+    hostSocket.emit('token:move', {
+      matchId,
+      tokenId: '0:0',
+      requestId: randomUUID(),
+    });
+    expect((await guestMoved2).seq).toBe(5);
+    expect((await guestTurn).playerId).toBe(guest.userId);
+    const events = await api()
+      .get(`/v1/matches/${matchId}/events?fromSeq=1&limit=10`)
+      .set(auth(host.accessToken));
+    expect(
+      (events.body.data.events as Array<{ seq: number }>).map((e) => e.seq),
+    ).toEqual([1, 2, 3, 4, 5, 6]);
   });
 
   it('timer expiry with no legal move skips the turn, exactly once', async () => {
@@ -681,14 +969,21 @@ describe('recovery + timers socket (real PostgreSQL + real Redis)', () => {
     const guestState = once<{ seq: number }>(guestConn, 'match:state');
     guestConn.emit('state:request', { matchId, lastSeq: 3 });
     expect((await guestState).seq).toBe(3);
-    const guestRolled = once<{ value: number; seq: number }>(
-      guestConn,
+    // The host rolls: its own dice:roll subscribes its socket, so
+    // it hears the roll. The guest's fresh socket does NOT hear it
+    // — state:request is read-only and no longer joins (F3) — so
+    // the guest observes the new seq through a fresh snapshot.
+    const hostRolled = once<{ value: number; seq: number }>(
+      hostConn,
       'dice:rolled',
     );
     hostConn.emit('dice:roll', { matchId, requestId: randomUUID() });
-    const roll = await guestRolled;
+    const roll = await hostRolled;
     expect(roll.value).toBe(6);
     expect(roll.seq).toBe(4);
+    const guestState2 = once<{ seq: number }>(guestConn, 'match:state');
+    guestConn.emit('state:request', { matchId, lastSeq: 4 });
+    expect((await guestState2).seq).toBe(4);
     void guestSocket;
   });
 });

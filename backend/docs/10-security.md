@@ -156,15 +156,16 @@ e2e tests (8 suites) — all green.
 ### Route-vs-guard enumeration (verified from source)
 
 Global guards, in order: `JwtAuthGuard` → `AccountStatusGuard` →
-`RolesGuard` → `RateLimitGuard`. `@Public()` skips the JWT check
+`EmailVerifiedGuard` → `RolesGuard` → `RateLimitGuard`. `@Public()` skips the JWT check
 (and the later guards pass with no principal). `JwtStrategy`
 enforces `role === 'player'`, `sid` session liveness
 (not revoked/expired, `userId` match), and loads the DB user row.
-`EmailVerifiedGuard` is controller-level on `UsersController`
-only — auth endpoints are intentionally exempt (login/resend must
-work while unverified), and logout is intentionally **not**
-email-verified-guarded (an unverified user must be able to log
-out).
+`EmailVerifiedGuard` is global since the Phase 5 remediation (F4)
+— it was controller-level on `UsersController` only before that,
+which left every Phase 5 route unguarded. The single exemption is
+logout, marked `@SkipEmailVerified()`; auth endpoints pass through
+the guard's no-principal rule because they are `@Public()`
+(login/resend must work while unverified, and logout must too).
 
 | Route | Guard state |
 |---|---|
@@ -185,6 +186,21 @@ out).
 | `GET /v1/health` | `@Public` · no rate limit |
 | `GET /v1/health/ready` | `@Public` · no rate limit |
 | `GET /v1/docs` (Swagger) | Non-production only; no auth (dev aid) |
+| `POST /v1/rooms` | JWT + status + verified + `@Roles('player')` · 100/min |
+| `POST /v1/rooms/join` | JWT + status + verified + `@Roles('player')` · 100/min |
+| `GET /v1/rooms/:id` | JWT + status + verified + `@Roles('player')` · 100/min |
+| `POST /v1/rooms/:id/leave` | JWT + status + verified + `@Roles('player')` · 100/min |
+| `POST /v1/matchmaking/join` | JWT + status + verified + `@Roles('player')` · 100/min |
+| `POST /v1/matchmaking/leave` | JWT + status + verified + `@Roles('player')` · 100/min |
+| `GET /v1/matchmaking/status` | JWT + status + verified + `@Roles('player')` · 100/min |
+| `GET /v1/matches/active` | JWT + status + verified + `@Roles('player')` · 100/min |
+| `GET /v1/matches/:id` | JWT + status + verified + `@Roles('player')` · 100/min |
+| `GET /v1/matches/:id/state` | JWT + status + verified + `@Roles('player')` · 100/min |
+| `GET /v1/matches/:id/events` | JWT + status + verified + `@Roles('player')` · 100/min |
+
+Phase 5 routes are verified-guarded by the global
+`EmailVerifiedGuard` (F4 remediation); the full Phase 5 contract
+is in `11-phase5-online-api.md`.
 
 Socket `/game`: handshake middleware + per-message `WsJwtGuard`
 (same sid/status/verified checks), `WsRateLimitGuard` 20 events/s

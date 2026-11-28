@@ -52,6 +52,7 @@ describe('dead-Redis gameplay (real PostgreSQL, Redis down)', () => {
   let matchId: string;
   let room2Id: string;
   let host2: { accessToken: string; userId: string };
+  let guest2: { accessToken: string; userId: string };
 
   const liveApi = () => request(liveApp.getHttpServer());
   const deadApi = () => request(deadApp.getHttpServer());
@@ -173,7 +174,7 @@ describe('dead-Redis gameplay (real PostgreSQL, Redis down)', () => {
     // A second room, ready but NOT started — the dead node must
     // refuse to start it.
     host2 = await verifiedAccessToken(liveApi);
-    const guest2 = await verifiedAccessToken(liveApi);
+    guest2 = await verifiedAccessToken(liveApi);
     const room2 = await liveApi()
       .post('/v1/rooms')
       .set(auth(host2.accessToken))
@@ -208,7 +209,24 @@ describe('dead-Redis gameplay (real PostgreSQL, Redis down)', () => {
     process.env.REDIS_URL = REDIS_URL;
     if (liveApp) await liveApp.close();
     if (dbName) await dropScratchDb(dbName);
-  });
+  }, 120000);
+
+  /** Events of one type seen within `ms` (for asserting non-delivery). */
+  function collectFor<T>(
+    client: ClientSocket,
+    event: string,
+    ms: number,
+  ): Promise<T[]> {
+    return new Promise((resolve) => {
+      const seen: T[] = [];
+      const handler = (data: T) => seen.push(data);
+      client.on(event, handler);
+      setTimeout(() => {
+        client.off(event, handler);
+        resolve(seen);
+      }, ms);
+    });
+  }
 
   it('boots degraded: liveness answers, readiness reports redis down', async () => {
     const live = await deadApi().get('/v1/health');
@@ -304,4 +322,171 @@ describe('dead-Redis gameplay (real PostgreSQL, Redis down)', () => {
       (events.body.data.events as Array<{ type: string }>).map((e) => e.type),
     ).toContain('dice_rolled');
   });
+
+  it('F3 (Redis down): REST leave evicts the leaver — silence afterwards', async () => {
+    // Room 2 (host2 + guest2, open, never started). Both join it on
+    // the dead node first — joins in parallel, dead-node ops are slow.
+    const room2 = await liveApi()
+      .get(`/v1/rooms/${room2Id}`)
+      .set(auth(host2.accessToken));
+    expect(room2.status).toBe(200);
+    const code = room2.body.data.code as string;
+    const host2Conn = await connect(deadPort, host2.accessToken);
+    const guest2Conn = await connect(deadPort, guest2.accessToken);
+    const join = async (client: ClientSocket) => {
+      const updated = once<{ room: { id: string } }>(client, 'room:updated');
+      client.emit('room:join', { roomCode: code });
+      await updated;
+    };
+    await Promise.all([join(host2Conn.client), join(guest2Conn.client)]);
+    // The guest leaves through the DEAD node's REST API.
+    const left = await deadApi()
+      .post(`/v1/rooms/${room2Id}/leave`)
+      .set(auth(guest2.accessToken));
+    expect(left.status).toBe(200);
+    const members = await liveApi()
+      .get(`/v1/rooms/${room2Id}`)
+      .set(auth(host2.accessToken));
+    expect(
+      (members.body.data.members as Array<{ userId: string }>).map(
+        (m) => m.userId,
+      ),
+    ).not.toContain(guest2.userId);
+    // The host toggles ready on the dead node: the host hears its
+    // own room:updated (positive control), the leaver hears nothing.
+    const guestQuiet = collectFor(guest2Conn.client, 'room:updated', 20000);
+    const hostSeesReady = once<{ ready: Record<string, boolean> }>(
+      host2Conn.client,
+      'room:updated',
+    );
+    host2Conn.client.emit('room:ready', { roomId: room2Id, ready: true });
+    const readyView = await hostSeesReady;
+    expect(readyView.ready[host2.userId]).toBe(true);
+    expect(await guestQuiet).toHaveLength(0);
+  }, 300000);
+
+  it('F3 (Redis down): forfeit goes quiet after its one player:forfeited', async () => {
+    // A FRESH 2-player match, started on the live node inside this
+    // test: the beforeAll match is minutes old by now and its 30 s
+    // turn timer would forfeit a player before this test runs, so
+    // the forfeit under test would never fire. Two fresh users need
+    // two fresh registrations — clear the shared per-IP register /
+    // verify-email budget first (beforeAll already spent 8 of 10).
+    await cleaner.clear();
+    const freshHost = await verifiedAccessToken(liveApi);
+    const freshGuest = await verifiedAccessToken(liveApi);
+    const freshRoom = await liveApi()
+      .post('/v1/rooms')
+      .set(auth(freshHost.accessToken))
+      .send({ maxPlayers: 2 });
+    expect(freshRoom.status).toBe(201);
+    const freshRoomId = freshRoom.body.data.id as string;
+    const freshCode = freshRoom.body.data.code as string;
+    await liveApi()
+      .post('/v1/rooms/join')
+      .set(auth(freshGuest.accessToken))
+      .send({ code: freshCode });
+    // Start it from the LIVE node (the dead node refuses new
+    // matches with MATCH_UNAVAILABLE).
+    const liveHost = await connect(livePort, freshHost.accessToken);
+    const liveGuest = await connect(livePort, freshGuest.accessToken);
+    const liveJoin = async (client: ClientSocket) => {
+      const updated = once<{ room: { id: string } }>(client, 'room:updated');
+      client.emit('room:join', { roomCode: freshCode });
+      await updated;
+    };
+    await Promise.all([liveJoin(liveHost.client), liveJoin(liveGuest.client)]);
+    const readyOnLive = async (client: ClientSocket, watcher: ClientSocket) => {
+      const updated = once(watcher, 'room:updated');
+      client.emit('room:ready', { roomId: freshRoomId, ready: true });
+      await updated;
+    };
+    await readyOnLive(liveGuest.client, liveHost.client);
+    await readyOnLive(liveHost.client, liveGuest.client);
+    const started = once<{ matchId: string }>(liveHost.client, 'match:started');
+    liveHost.client.emit('match:start', { roomId: freshRoomId });
+    const freshMatchId = (await started).matchId;
+    liveHost.client.disconnect();
+    liveGuest.client.disconnect();
+    // The in-progress match, on the dead node. Both sockets
+    // (re)subscribe with an acting intent first — a roll that
+    // applies or is rejected either way joins the socket to the
+    // match room on this node.
+    const hostConn = await connect(deadPort, freshHost.accessToken);
+    const guestConn = await connect(deadPort, freshGuest.accessToken);
+    const subscribe = (client: ClientSocket) =>
+      Promise.race([
+        once(client, 'action:rejected').then(() => 'rejected'),
+        once(client, 'dice:rolled').then(() => 'rolled'),
+      ]);
+    const hostSub = subscribe(hostConn.client);
+    const guestSub = subscribe(guestConn.client);
+    hostConn.client.emit('dice:roll', {
+      matchId: freshMatchId,
+      requestId: randomUUID(),
+    });
+    guestConn.client.emit('dice:roll', {
+      matchId: freshMatchId,
+      requestId: randomUUID(),
+    });
+    await Promise.all([hostSub, guestSub]);
+    // The guest leaves: forfeit ends the match (2 players), so the
+    // guest hears player:forfeited once + the terminal match:ended —
+    // the direct result of their forfeit — and nothing after it.
+    const guestForfeits: Array<{ playerId: string }> = [];
+    guestConn.client.on('player:forfeited', (data) =>
+      guestForfeits.push(data as { playerId: string }),
+    );
+    const hostForfeited = once<{ playerId: string }>(
+      hostConn.client,
+      'player:forfeited',
+      120000,
+    );
+    const guestForfeited = once<{ playerId: string }>(
+      guestConn.client,
+      'player:forfeited',
+      120000,
+    );
+    const hostEnded = once<{ winnerId: string }>(
+      hostConn.client,
+      'match:ended',
+      120000,
+    );
+    const guestEnded = once<{ winnerId: string; seq: number }>(
+      guestConn.client,
+      'match:ended',
+      120000,
+    );
+    guestConn.client.emit('room:leave', { roomId: freshRoomId });
+    const guestForfeit = await guestForfeited;
+    expect(guestForfeit.playerId).toBe(freshGuest.userId);
+    expect((await hostForfeited).playerId).toBe(freshGuest.userId);
+    const guestEnd = await guestEnded;
+    expect(guestEnd.winnerId).toBe(freshHost.userId);
+    expect((await hostEnded).winnerId).toBe(freshHost.userId);
+    // Exactly one forfeit event reached the guest, and the room row
+    // closed — the match is over, so there is nothing left to hear.
+    await new Promise((r) => setTimeout(r, 1000));
+    expect(guestForfeits).toHaveLength(1);
+    const roomRows = await ds.query(
+      `SELECT "status" FROM "rooms" WHERE "id" = $1`,
+      [freshRoomId],
+    );
+    expect(roomRows[0].status).toBe('closed');
+    // A fresh socket can still read the final state (read-only):
+    // its seq is the match:ended seq. (The engine phase stays
+    // 'awaitingRoll' after a forfeit end — applyForfeitToState
+    // never marks the engine finished; the match being over is the
+    // match status, asserted via REST below — not the snapshot.)
+    const fresh = await connect(deadPort, freshGuest.accessToken);
+    const state = once<{ seq: number }>(fresh.client, 'match:state');
+    fresh.client.emit('state:request', { matchId: freshMatchId, lastSeq: 0 });
+    expect((await state).seq).toBe(guestEnd.seq);
+    const rest = await liveApi()
+      .get(`/v1/matches/${freshMatchId}`)
+      .set(auth(freshHost.accessToken));
+    expect(rest.status).toBe(200);
+    expect(rest.body.data.status).toBe('completed');
+    expect(rest.body.data.winnerId).toBe(freshHost.userId);
+  }, 300000);
 });

@@ -10,8 +10,73 @@ import 'package:diceup/data/online/game_room_service.dart';
 import 'package:diceup/data/online/game_socket_client.dart';
 import 'package:diceup/domain/online/connection_state.dart';
 import 'package:diceup/data/online/token_storage.dart';
+import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:socket_io_client/socket_io_client.dart' as io;
+
+/// A scriptable stand-in for [io.Socket]: records handlers and emits,
+/// fires `connect` / `connect_error` / `disconnect` on demand. The
+/// production socket is never constructed in these tests.
+class FakeSocket extends Fake implements io.Socket {
+  bool failConnect = false;
+
+  @override
+  bool connected = false;
+
+  final Map<String, List<Function>> handlers = {};
+  final List<(String, dynamic)> emitted = [];
+
+  @override
+  Function() on(String event, Function handler) {
+    (handlers[event] ??= []).add(handler);
+    return () {};
+  }
+
+  @override
+  void emit(String event, [dynamic data]) {
+    emitted.add((event, data));
+  }
+
+  @override
+  io.Socket connect() {
+    if (failConnect) {
+      connected = false;
+      for (final handler in handlers['connect_error'] ?? []) {
+        handler(<String, Object?>{
+          'success': false,
+          'error': <String, Object?>{
+            'code': 'UNAUTHORIZED',
+            'message': 'Invalid or expired access token.',
+          },
+        });
+      }
+      return this;
+    }
+    connected = true;
+    for (final handler in handlers['connect'] ?? []) {
+      handler(null);
+    }
+    return this;
+  }
+
+  @override
+  void dispose() {
+    connected = false;
+  }
+
+  void fire(String event, dynamic data) {
+    for (final handler in handlers[event] ?? []) {
+      handler(data);
+    }
+  }
+
+  /// Emitted `state:request` payloads, in order.
+  List<Map<String, Object?>> get stateRequests => emitted
+      .where((e) => e.$1 == 'state:request')
+      .map((e) => e.$2 as Map<String, Object?>)
+      .toList();
+}
 
 /// In-memory [TokenStorage] for tests: same contract as the secure
 /// implementation, no platform channel, no persistence.
