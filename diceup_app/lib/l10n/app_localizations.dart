@@ -48,8 +48,7 @@ import 'app_localizations_en.dart';
 /// To configure the locales supported by your app, you’ll need to edit this
 /// file.
 ///
-/// First, open your project’s ios/Runner.xcworkspace Xcode workspace file.
-/// Then, in the Project Navigator, open the Info.plist file under the Runner
+/// First, open your project’s ios/Runner.xcworkspace Xcode workspace file./// Then, in the Project Navigator, open the Info.plist file under the Runner
 /// project’s Runner folder.
 ///
 /// Next, select the Information Property List item, select Add Item from the
@@ -465,6 +464,36 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Your local history couldn\'t be read, so it was reset. You can keep playing.'**
   String get homeDatabaseRecovered;
+
+  /// No description provided for @homeLobbyLatestTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Latest match'**
+  String get homeLobbyLatestTitle;
+
+  /// No description provided for @homeLobbyMatches.
+  ///
+  /// In en, this message translates to:
+  /// **'Matches'**
+  String get homeLobbyMatches;
+
+  /// No description provided for @homeLobbyRecordTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Your record'**
+  String get homeLobbyRecordTitle;
+
+  /// No description provided for @homeLobbyWinRate.
+  ///
+  /// In en, this message translates to:
+  /// **'Win rate'**
+  String get homeLobbyWinRate;
+
+  /// No description provided for @homeLobbyWins.
+  ///
+  /// In en, this message translates to:
+  /// **'Wins'**
+  String get homeLobbyWins;
 
   /// Home button and history screen title.
   ///
