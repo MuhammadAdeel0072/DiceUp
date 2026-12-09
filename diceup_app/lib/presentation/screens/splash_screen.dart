@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../../core/design_system/diceup_colors.dart';
+import '../../core/design_system/diceup_components.dart';
+import '../../core/design_system/diceup_spacing.dart';
 import '../../data/local/app_startup.dart';
 import '../../l10n/app_strings.dart';
 import '../navigation/app_routes.dart';
@@ -82,6 +84,38 @@ class _SplashScreenState extends State<SplashScreen> {
               l10n.splashTagline,
               style: textTheme.bodyLarge?.copyWith(
                 color: const Color(0xFFCBD5E1),
+              ),
+            ),
+            const SizedBox(height: 20),
+            // Brand moment (premium pass): the four seat shapes in
+            // their on-dark player colours and the one restrained
+            // gold rule — the same marks the lobby hero shows, so
+            // the brand reads identically from splash to Home.
+            // Shape + colour, never colour alone (D-27). Decorative:
+            // the wordmark above already names the app for a screen
+            // reader.
+            ExcludeSemantics(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (var seat = 0; seat < 4; seat++) ...[
+                    if (seat > 0) const SizedBox(width: 10),
+                    PlayerShapeMarker(
+                      shape: PlayerShape.forSeat(seat),
+                      color: DiceUpColors.playerColorOnDark(seat),
+                      size: 18,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+            Container(
+              width: 48,
+              height: 3,
+              decoration: BoxDecoration(
+                color: DiceUpColors.gold,
+                borderRadius: BorderRadius.circular(DiceUpSpacing.radiusSm),
               ),
             ),
             const SizedBox(height: 32),
