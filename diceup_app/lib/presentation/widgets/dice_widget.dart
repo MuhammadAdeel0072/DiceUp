@@ -139,8 +139,22 @@ class DiceWidget extends StatelessWidget {
         curve: Curves.easeOut,
         width: size,
         height: size,
+        // Premium pass: the face carries a very subtle warm ivory
+        // fall-off (top-left light, bottom-right shade) so the dice
+        // reads as a solid piece with depth instead of a flat white
+        // square — the same warm-neutral family as the board's ivory
+        // surfaces. The pips stay flat navy for readability at
+        // glance size; the teal rollable border, lifted shadow and
+        // state crossfade are untouched.
         decoration: BoxDecoration(
           color: enabled || rolling ? Colors.white : DiceUpColors.surfaceMuted,
+          gradient: enabled || rolling
+              ? const LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [Colors.white, Color(0xFFF4F0E4)],
+                )
+              : null,
           borderRadius: DiceUpSpacing.radiusMdBorder,
           border: Border.all(
             color: rollable || rolling

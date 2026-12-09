@@ -405,13 +405,29 @@ class LudoBoardPainter extends CustomPainter {
     boardPaint.color = DiceUpColors.surface;
     canvas.drawRect(Offset.zero & size, boardPaint);
 
-    // Yards.
+    // Yards (premium pass): the coloured quadrant keeps its flat
+    // base, and the ivory inner panel becomes a rounded plate with a
+    // thin outline in the player colour — the classic "yard plate"
+    // look. The plate still spans the same area (the same 1.1-cell
+    // deflate), so the fixed yard token slots sit exactly where they
+    // did and the geometry is untouched.
     for (var seat = 0; seat < 4; seat++) {
       final yardRect = _yardRect(seat, cell);
       boardPaint.color = DiceUpColors.playerColor(seat);
       canvas.drawRect(yardRect, boardPaint);
+      final innerRRect = RRect.fromRectAndRadius(
+        yardRect.deflate(cell * 1.1),
+        Radius.circular(cell * 0.45),
+      );
       boardPaint.color = DiceUpColors.surface;
-      canvas.drawRect(yardRect.deflate(cell * 1.1), boardPaint);
+      canvas.drawRRect(innerRRect, boardPaint);
+      canvas.drawRRect(
+        innerRRect,
+        Paint()
+          ..color = DiceUpColors.playerColor(seat).withValues(alpha: 0.35)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.5,
+      );
     }
     // Current-seat yard glow (Stage 2 turn system, F3): a teal
     // outline around the current player's yard only, drawn from
@@ -449,13 +465,16 @@ class LudoBoardPainter extends CustomPainter {
         // palest. Full colour makes them the strongest, not the
         // palest, on the board.
         boardPaint.color = DiceUpColors.forColour(colour);
-        canvas.drawRect(_cellRect(cellPos, cell), boardPaint);
-        canvas.drawRect(_cellRect(cellPos, cell), gridPaint);
+        canvas.drawRRect(_cellRRect(cellPos, cell), boardPaint);
+        canvas.drawRRect(_cellRRect(cellPos, cell), gridPaint);
       }
       // The former 5th home-path cell (D-20): part of home, in the
       // seat's full colour — never a token cell.
       boardPaint.color = DiceUpColors.forColour(colour);
-      canvas.drawRect(_cellRect(_homeApproachCells[colour]!, cell), boardPaint);
+      canvas.drawRRect(
+        _cellRRect(_homeApproachCells[colour]!, cell),
+        boardPaint,
+      );
     }
 
     // Centre home: four triangles, one per seat.
@@ -579,6 +598,18 @@ class LudoBoardPainter extends CustomPainter {
   Rect _cellRect(math.Point<int> cellPos, double cell) =>
       Rect.fromLTWH(cellPos.y * cell, cellPos.x * cell, cell, cell);
 
+  /// The same cell rect as [_cellRect], with softly rounded corners
+  /// (premium pass): every cell fill and outline is drawn as a rounded
+  /// rectangle so the track reads as a crafted path rather than a raw
+  /// grid. Purely visual — the rect and its centre are identical, so
+  /// the geometry contract ([boardCellForToken]/[boardTokenCenter]) is
+  /// untouched.
+  RRect _cellRRect(math.Point<int> cellPos, double cell) =>
+      RRect.fromRectAndRadius(
+        _cellRect(cellPos, cell),
+        Radius.circular(cell * 0.12),
+      );
+
   void _drawCell(
     Canvas canvas,
     math.Point<int> cellPos,
@@ -588,6 +619,7 @@ class LudoBoardPainter extends CustomPainter {
     int trackIndex,
   ) {
     final rect = _cellRect(cellPos, cell);
+    final rrect = _cellRRect(cellPos, cell);
     // Start cells get their seat colour at FULL strength (Stage 2,
     // F2 — the audit found them at 0.35 alpha), looked up from
     // [Board] (M3.5) — never `trackIndex ~/ 13`. A start cell is
@@ -598,8 +630,8 @@ class LudoBoardPainter extends CustomPainter {
     final startColour = _colourByStartCell[trackIndex];
     if (startColour != null) {
       fillPaint.color = DiceUpColors.forColour(startColour);
-      canvas.drawRect(rect, fillPaint);
-      canvas.drawRect(rect, gridPaint);
+      canvas.drawRRect(rrect, fillPaint);
+      canvas.drawRRect(rrect, gridPaint);
       _drawStar(
         canvas,
         rect.center,
@@ -620,9 +652,12 @@ class LudoBoardPainter extends CustomPainter {
       // amber ring around the cell, so the safe marker no longer
       // depends on a pale fill.
       fillPaint.color = DiceUpColors.surface;
-      canvas.drawRect(rect, fillPaint);
-      canvas.drawRect(
-        rect.deflate(0.75),
+      canvas.drawRRect(rrect, fillPaint);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          rect.deflate(0.75),
+          Radius.circular(cell * 0.12),
+        ),
         Paint()
           ..color = DiceUpColors.amber
           ..style = PaintingStyle.stroke
@@ -636,9 +671,9 @@ class LudoBoardPainter extends CustomPainter {
       );
     } else {
       fillPaint.color = DiceUpColors.surface;
-      canvas.drawRect(rect, fillPaint);
+      canvas.drawRRect(rrect, fillPaint);
     }
-    canvas.drawRect(rect, gridPaint);
+    canvas.drawRRect(rrect, gridPaint);
   }
 
   void _drawStar(
@@ -691,6 +726,24 @@ class LudoBoardPainter extends CustomPainter {
           ..strokeWidth = 1,
       );
     }
+    // Home medallion (premium pass): a small ivory disc with a gold
+    // ring at the exact centre — the finishing eye of the board, in
+    // the sparing gold accent. It is drawn beneath the tokens: home
+    // tokens cluster across the centre and cover it as they arrive,
+    // exactly as before.
+    canvas.drawCircle(
+      centre,
+      cell * 0.42,
+      Paint()..color = DiceUpColors.surface,
+    );
+    canvas.drawCircle(
+      centre,
+      cell * 0.42,
+      Paint()
+        ..color = DiceUpColors.gold.withValues(alpha: 0.55)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.5,
+    );
   }
 
   void _drawToken(
