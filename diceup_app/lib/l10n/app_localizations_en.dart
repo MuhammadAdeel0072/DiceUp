@@ -231,6 +231,21 @@ class AppLocalizationsEn extends AppLocalizations {
       'Your local history couldn\'t be read, so it was reset. You can keep playing.';
 
   @override
+  String get homeLobbyLatestTitle => 'Latest match';
+
+  @override
+  String get homeLobbyMatches => 'Matches';
+
+  @override
+  String get homeLobbyRecordTitle => 'Your record';
+
+  @override
+  String get homeLobbyWinRate => 'Win rate';
+
+  @override
+  String get homeLobbyWins => 'Wins';
+
+  @override
   String get homeMatchHistory => 'Match History';
 
   @override
