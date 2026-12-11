@@ -1,6 +1,7 @@
 import type { ExecutionContext } from '@nestjs/common';
 import { AccountStatusGuard } from '../../src/common/guards/account-status.guard';
 import { EmailVerifiedGuard } from '../../src/common/guards/email-verified.guard';
+import { SKIP_EMAIL_VERIFIED_KEY } from '../../src/common/decorators/skip-email-verified.decorator';
 import type { RequestUser } from '../../src/common/guards/request-user';
 import { RolesGuard } from '../../src/common/guards/roles.guard';
 import { Reflector } from '@nestjs/core';
@@ -81,6 +82,34 @@ describe('EmailVerifiedGuard (FR-03)', () => {
   it('denies unverified users with 403 EMAIL_NOT_VERIFIED', () => {
     try {
       guard.canActivate(makeContext(makeUser({ emailVerified: false })));
+      fail('should have thrown');
+    } catch (err) {
+      const e = err as { status: number; response: { code: string } };
+      expect(e.status).toBe(403);
+      expect(e.response.code).toBe('EMAIL_NOT_VERIFIED');
+    }
+  });
+
+  it('allows unverified users on a @SkipEmailVerified() route (logout)', () => {
+    const reflector = new Reflector();
+    jest.spyOn(reflector, 'getAllAndOverride').mockImplementation((key) => {
+      if (key === SKIP_EMAIL_VERIFIED_KEY) return true as never;
+      return undefined as never;
+    });
+    const exemptGuard = new EmailVerifiedGuard(reflector);
+    expect(
+      exemptGuard.canActivate(makeContext(makeUser({ emailVerified: false }))),
+    ).toBe(true);
+  });
+
+  it('still denies unverified users when no exemption metadata is present', () => {
+    const reflector = new Reflector();
+    jest
+      .spyOn(reflector, 'getAllAndOverride')
+      .mockReturnValue(undefined as never);
+    const guarded = new EmailVerifiedGuard(reflector);
+    try {
+      guarded.canActivate(makeContext(makeUser({ emailVerified: false })));
       fail('should have thrown');
     } catch (err) {
       const e = err as { status: number; response: { code: string } };

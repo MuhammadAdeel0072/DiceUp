@@ -14,6 +14,7 @@ import {
 } from '@nestjs/swagger';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { Public } from '../common/decorators/public.decorator';
+import { SkipEmailVerified } from '../common/decorators/skip-email-verified.decorator';
 import type { RequestUser } from '../common/guards/request-user';
 import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
 import { RATE_LIMITS } from './auth.constants';
@@ -80,6 +81,7 @@ export class AuthController {
     return this.auth.refresh(dto);
   }
 
+  @SkipEmailVerified()
   @Post('logout')
   @HttpCode(HttpStatus.OK)
   @ApiBearerAuth()

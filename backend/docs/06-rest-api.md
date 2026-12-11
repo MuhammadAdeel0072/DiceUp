@@ -38,7 +38,7 @@ for the token model, the guard chain, and the account-state rules.
 ## Users (`/v1/users`)
 
 All routes require an authenticated, email-verified player
-(global `JwtAuthGuard` + `AccountStatusGuard` + controller
+(global `JwtAuthGuard` + `AccountStatusGuard` + global
 `EmailVerifiedGuard` + `@Roles('player')`). All authenticated REST
 is additionally rate-limited at 100/min per user.
 

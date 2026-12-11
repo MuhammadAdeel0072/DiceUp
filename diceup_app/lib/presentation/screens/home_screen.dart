@@ -1,6 +1,8 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../providers/app_providers.dart';
 
 import '../../core/design_system/diceup_colors.dart';
 import '../../core/design_system/diceup_components.dart';
@@ -89,6 +91,18 @@ class _HomeScreenState extends State<HomeScreen> {
     super.didChangeDependencies();
     if (_startupHandled) return;
     _startupHandled = true;
+    // Start the auth session restore (Phase 5, Stage 2; FR-09):
+    // Home is the first interactive screen, so the persisted
+    // session restores at launch, not at the first Play Online tap.
+    // Read, not watch — Home renders the same either way, and a
+    // Consumer in build would crash bare-screen tests (no
+    // ProviderScope; see the Play Online note below).
+    try {
+      ProviderScope.containerOf(context).read(authStateProvider);
+    } on StateError {
+      // No scope — a bare-screen test; the online prompt falls back
+      // to the guest dialog.
+    }
     final startup = AppDependenciesScope.maybeOf(context)?.startup;
     if (startup == null) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -341,6 +355,53 @@ class _HomeScreenState extends State<HomeScreen> {
   /// prompt cannot be missed or mistaken for navigation.
   void _showOnlineLoginPrompt(BuildContext context) {
     final l10n = stringsOf(context);
+    AuthState? auth;
+    ProviderContainer? container;
+    try {
+      container = ProviderScope.containerOf(context);
+      auth = container.read(authStateProvider);
+    } on StateError {
+      auth = null;
+      container = null;
+    }
+    final user = auth?.user;
+    if (auth?.status == AuthStatus.signedIn && user != null) {
+      DiceUpDialog.show<void>(
+        context,
+        title: l10n.homePlayOnline,
+        content: Text(l10n.homeOnlineSignedIn(user.displayName)),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              Navigator.of(context).pop();
+              await container?.read(authStateProvider.notifier).logout();
+            },
+            child: Text(l10n.homeOnlineLogOut),
+          ),
+          TextButton(
+            onPressed: () {
+              Navigator.of(context).pop();
+              Navigator.of(context).pushNamed(AppRoutes.account);
+            },
+            child: Text(l10n.homeOnlineViewAccount),
+          ),
+          // Phase 5, Stage 3: rooms are live — the lobby is one tap
+          // from the signed-in prompt.
+          ElevatedButton(
+            onPressed: () {
+              Navigator.of(context).pop();
+              Navigator.of(context).pushNamed(AppRoutes.onlineLobby);
+            },
+            child: Text(l10n.homeOnlinePlay),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text(l10n.ok),
+          ),
+        ],
+      );
+      return;
+    }
     DiceUpDialog.show<void>(
       context,
       title: l10n.homePlayOnline,
@@ -349,6 +410,13 @@ class _HomeScreenState extends State<HomeScreen> {
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
           child: Text(l10n.ok),
+        ),
+        ElevatedButton(
+          onPressed: () {
+            Navigator.of(context).pop();
+            Navigator.of(context).pushNamed(AppRoutes.login);
+          },
+          child: Text(l10n.loginTitle),
         ),
       ],
     );
